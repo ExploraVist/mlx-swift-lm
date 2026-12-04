@@ -10,6 +10,17 @@
 //  comparison against Python mlx_vlm ground truth. MINICPM_HARNESS_SHOW_PROMPT=1 also
 //  prints the decoded prompt.
 //
+//  Manifest mode (benchmarks):
+//    swift run -c release minicpm-harness <model-dir> --manifest in.jsonl --out out.jsonl
+//        [--tag <name>] [--limit <n>]
+//
+//  Each line of in.jsonl is one item: {"id", "image" (path relative to the manifest),
+//  "prompt", "samples", "temperature", "max_tokens"}. The prompt is used as given, as the
+//  app's MiniCPMModel does (UserInput(prompt: .text(prompt), images: [image])). Each item is
+//  answered `samples` times and one line is appended to out.jsonl:
+//  {"id", "model", "responses": [...], "n_prompt", "secs": [...], "gen_tokens": [...],
+//   "peak_mb"}. Items whose id is already in out.jsonl are skipped, so a run resumes.
+//
 
 import Foundation
 import HuggingFace
@@ -31,6 +42,14 @@ final class ProgressBox: @unchecked Sendable {
     }
 }
 
+/// One manifest item's answers. Sendable, so it can leave the model actor.
+struct ItemResult: Sendable {
+    var responses: [String] = []
+    var secs: [Double] = []
+    var genTokens: [Int] = []
+    var promptTokens = 0
+}
+
 @main
 struct Harness {
     static func main() async {
@@ -49,6 +68,24 @@ struct Harness {
                 "usage: minicpm-harness <model-dir|--remote|--remote-v47> "
                     + "<image-path>[,<image-path>...] [prompt...]")
             exit(2)
+        }
+        if let m = args.firstIndex(of: "--manifest") {
+            guard m + 1 < args.count, let o = args.firstIndex(of: "--out"), o + 1 < args.count else {
+                print("usage: minicpm-harness <model-dir> --manifest in.jsonl --out out.jsonl [--tag name] [--limit n]")
+                exit(2)
+            }
+            func option(_ name: String) -> String? {
+                guard let i = args.firstIndex(of: name), i + 1 < args.count else { return nil }
+                return args[i + 1]
+            }
+            let modelDir = URL(fileURLWithPath: args[1])
+            try await runManifest(
+                modelDir: modelDir,
+                manifest: URL(fileURLWithPath: args[m + 1]),
+                out: URL(fileURLWithPath: args[o + 1]),
+                tag: option("--tag") ?? modelDir.lastPathComponent,
+                limit: option("--limit").flatMap(Int.init))
+            return
         }
         let imagePaths = args[2].split(separator: ",").map { URL(fileURLWithPath: String($0)) }
         let showPrompt = ProcessInfo.processInfo.environment["MINICPM_HARNESS_SHOW_PROMPT"] == "1"
@@ -142,5 +179,101 @@ struct Harness {
             print(result)
         }
         print("\n=== DONE ===")
+    }
+
+    /// Benchmark mode: answer every item of a manifest `samples` times and append one JSON
+    /// line per item. Resumes by skipping ids already written.
+    static func runManifest(modelDir: URL, manifest: URL, out: URL, tag: String, limit: Int?) async throws {
+        let base = manifest.deletingLastPathComponent()
+        var items: [[String: Any]] = []
+        for line in try String(contentsOf: manifest, encoding: .utf8).split(separator: "\n") {
+            guard let data = line.data(using: .utf8),
+                let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+            else { continue }
+            items.append(obj)
+        }
+        var done = Set<String>()
+        if let text = try? String(contentsOf: out, encoding: .utf8) {
+            for line in text.split(separator: "\n") {
+                if let data = line.data(using: .utf8),
+                    let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                    let id = obj["id"] as? String
+                {
+                    done.insert(id)
+                }
+            }
+        } else {
+            FileManager.default.createFile(atPath: out.path, contents: nil)
+        }
+        var todo = items.filter { !done.contains($0["id"] as? String ?? "") }
+        if let limit { todo = Array(todo.prefix(limit)) }
+        print("\(tag): \(todo.count) items to run, \(done.count) already done")
+        guard !todo.isEmpty else { return }
+
+        MLX.GPU.set(cacheLimit: 1024 * 1024 * 1024)
+        let container = try await VLMModelFactory.shared.loadContainer(
+            from: modelDir, using: #huggingFaceTokenizerLoader())
+        let handle = try FileHandle(forWritingTo: out)
+        defer { try? handle.close() }
+        try handle.seekToEnd()
+
+        let runStart = Date()
+        for (index, item) in todo.enumerated() {
+            guard let id = item["id"] as? String, let image = item["image"] as? String,
+                let prompt = item["prompt"] as? String
+            else { continue }
+            let samples = (item["samples"] as? NSNumber)?.intValue ?? 1
+            let temperature = (item["temperature"] as? NSNumber)?.floatValue ?? 0.7
+            let maxTokens = (item["max_tokens"] as? NSNumber)?.intValue ?? 240
+            let imageURL = base.appendingPathComponent(image)
+            Memory.peakMemory = 0
+
+            let result = try await container.perform { (context: ModelContext) -> ItemResult in
+                var result = ItemResult()
+                for _ in 0 ..< samples {
+                    let start = Date()
+                    var userInput = UserInput(prompt: .text(prompt), images: [.url(imageURL)])
+                    userInput.processing = .init()
+                    let lmInput = try await context.processor.prepare(input: userInput)
+                    result.promptTokens = lmInput.text.tokens.size
+                    let parameters = GenerateParameters(maxTokens: maxTokens, temperature: temperature)
+                    var output = ""
+                    var generated = 0
+                    let stream = try MLXLMCommon.generate(
+                        input: lmInput, parameters: parameters, context: context)
+                    for await event in stream {
+                        switch event {
+                        case .chunk(let chunk): output += chunk
+                        case .info(let info): generated = info.generationTokenCount
+                        default: break
+                        }
+                    }
+                    result.responses.append(output.trimmingCharacters(in: .whitespacesAndNewlines))
+                    result.secs.append((Date().timeIntervalSince(start) * 1000).rounded() / 1000)
+                    result.genTokens.append(generated)
+                }
+                return result
+            }
+            let line: [String: Any] = [
+                "id": id, "model": tag, "responses": result.responses, "n_prompt": result.promptTokens,
+                "secs": result.secs, "gen_tokens": result.genTokens,
+                "peak_mb": (Double(Memory.peakMemory) / 1e6).rounded(),
+            ]
+            var data = try JSONSerialization.data(withJSONObject: line, options: [.sortedKeys])
+            data.append(0x0A)
+            try handle.write(contentsOf: data)
+
+            if index < 5 || index % 100 == 0 {
+                let rate = Date().timeIntervalSince(runStart) / Double(index + 1)
+                let first = result.responses.first ?? ""
+                print(
+                    String(
+                        format: "[%d/%d] %.2f s/item, about %.0f min left | %@ -> %@",
+                        index + 1, todo.count, rate, rate * Double(todo.count - index - 1) / 60, id,
+                        String(first.prefix(90))))
+                fflush(stdout)
+            }
+        }
+        print(String(format: "done: %d items in %.1f min", todo.count, Date().timeIntervalSince(runStart) / 60))
     }
 }
