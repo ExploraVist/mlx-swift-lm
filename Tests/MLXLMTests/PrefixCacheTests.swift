@@ -126,18 +126,19 @@ final class PrefixCacheTests: XCTestCase {
                 XCTAssertEqual(prefix.tokens.suffix(2), [sliceEnd, newline])
             }
 
-            // Another image in between changes the model's rope delta; stage B restores it.
+            // Another image in between has its own rope delta; it must not touch this one.
             let other = try await processor.prepare(
                 input: UserInput(prompt: "Hi", images: [.ciImage(image(width: 500, height: 300))]))
             let full = try await processor.prepare(input: prompt.userInput(question: "What is it?"))
             let fullTokens = full.text.tokens.reshaped(-1).asArray(Int32.self).map(Int.init)
             let frames = try XCTUnwrap(full.image?.frames)
 
-            let oneShot = try decode(
-                model: model, input: full, cache: model.newCache(parameters: nil))
-            let oneShotDelta = model.ropeDelta
-            _ = try model.prepare(other, cache: model.newCache(parameters: nil), windowSize: nil)
-            XCTAssertNotEqual(model.ropeDelta, oneShotDelta)
+            let oneCache = model.newCache(parameters: nil)
+            let oneShot = try decode(model: model, input: full, cache: oneCache)
+            let oneShotDelta = model.ropeDelta(for: oneCache)
+            let otherCache = model.newCache(parameters: nil)
+            _ = try model.prepare(other, cache: otherCache, windowSize: nil)
+            XCTAssertNotEqual(model.ropeDelta(for: otherCache), oneShotDelta)
 
             let next = try XCTUnwrap(
                 try PrefixCache.continuation(of: prefix, question: "What is it?", context: context))
@@ -151,7 +152,7 @@ final class PrefixCacheTests: XCTestCase {
 
             let split = try decode(
                 model: model, input: next.input, cache: next.cache, tokens: oneShot.tokens)
-            XCTAssertEqual(model.ropeDelta, oneShotDelta)
+            XCTAssertEqual(model.ropeDelta(for: next.cache), oneShotDelta)
             assertClose(split.logits, oneShot.logits)
 
             XCTAssertThrowsError(
@@ -196,6 +197,88 @@ final class PrefixCacheTests: XCTestCase {
             let split = try decode(
                 model: model, input: next.input, cache: next.cache, tokens: oneShot.tokens)
             assertClose(split.logits, oneShot.logits)
+        }
+    }
+
+    /// A prefix does not keep its model alive, and a later model (even one reloaded at the
+    /// same address) is not taken for the one that made it.
+    func testPrefixHoldsItsModelWeakly() async throws {
+        let processor = try await VLMProcessorTypeRegistry.shared.createModel(
+            configuration: Data(qwenPreprocessor.utf8), processorType: "Qwen3VLProcessor",
+            tokenizer: QwenTokenizer())
+        let prompt = PrefixCache.Prompt(image: .ciImage(image(width: 320, height: 256)))
+        var prefix: PreparedPrefix?
+        do {
+            let model = try makeQwen35()
+            let context = ModelContext(
+                configuration: ModelConfiguration(id: "test/qwen35"), model: model,
+                processor: processor, tokenizer: QwenTokenizer())
+            prefix = try await PrefixCache.prepare(prompt, context: context)
+            XCTAssertTrue(prefix?.model === model)
+        }
+        let unloaded = try XCTUnwrap(prefix)
+        XCTAssertNil(unloaded.model)
+        let reloaded = ModelContext(
+            configuration: ModelConfiguration(id: "test/qwen35"), model: try makeQwen35(),
+            processor: processor, tokenizer: QwenTokenizer())
+        XCTAssertThrowsError(
+            try PrefixCache.continuation(of: unloaded, question: "Why?", context: reloaded))
+    }
+
+    /// A stage A (or any prepare) for another photo while an answer is still decoding must
+    /// not move that answer's positions: the generation task decodes outside `perform`.
+    func testDecodingSurvivesStageAForAnotherPhoto() async throws {
+        for (model, processor, context, size) in try await bothModels() {
+            let prompt = PrefixCache.Prompt(image: .ciImage(image(width: size.0, height: size.1)))
+            let other = PrefixCache.Prompt(
+                image: .ciImage(image(width: size.0 / 2 + 48, height: size.1 + 64)))
+            let full = try await processor.prepare(input: prompt.userInput(question: "Why?"))
+            let plain = try decode(
+                model: model, input: full, cache: model.newCache(parameters: nil))
+
+            // Decode again, with a stage A for the other photo after the first step.
+            var pending: PreparedPrefix?
+            let interrupted = try await decodeInterrupted(
+                model: model, input: full, tokens: plain.tokens
+            ) {
+                pending = try await PrefixCache.prepare(other, context: context)
+            }
+            XCTAssertNotNil(pending)
+            assertClose(interrupted, plain.logits)
+        }
+    }
+
+    /// Several prefixes can wait for stage B at once, and several stage B inputs can be made
+    /// before any is generated.
+    func testTwoPendingContinuations() async throws {
+        for (model, processor, context, size) in try await bothModels() {
+            let prompts = [
+                PrefixCache.Prompt(image: .ciImage(image(width: size.0, height: size.1))),
+                PrefixCache.Prompt(
+                    image: .ciImage(image(width: size.0 / 2 + 48, height: size.1 + 64))),
+            ]
+            var oneShots: [(logits: [MLXArray], tokens: [Int])] = []
+            for prompt in prompts {
+                let full = try await processor.prepare(input: prompt.userInput(question: "Why?"))
+                oneShots.append(
+                    try decode(model: model, input: full, cache: model.newCache(parameters: nil)))
+            }
+            var prefixes: [PreparedPrefix] = []
+            for prompt in prompts {
+                let prepared = try await PrefixCache.prepare(prompt, context: context)
+                prefixes.append(try XCTUnwrap(prepared))
+            }
+            let nexts = try prefixes.map {
+                try XCTUnwrap(
+                    try PrefixCache.continuation(of: $0, question: "Why?", context: context))
+            }
+            // Generate in the other order than the stage B inputs were made.
+            for i in [1, 0] {
+                let split = try decode(
+                    model: model, input: nexts[i].input, cache: nexts[i].cache,
+                    tokens: oneShots[i].tokens)
+                assertClose(split.logits, oneShots[i].logits)
+            }
         }
     }
 
@@ -308,6 +391,58 @@ final class PrefixCacheTests: XCTestCase {
         }
         eval(logits)
         return (logits, chosen)
+    }
+
+    /// `decode`, with `between` run after the first step.
+    private func decodeInterrupted(
+        model: any LanguageModel, input: LMInput, tokens: [Int],
+        between: () async throws -> Void
+    ) async throws -> [MLXArray] {
+        let cache = model.newCache(parameters: nil)
+        guard case .logits(let prompt) = try model.prepare(input, cache: cache, windowSize: nil)
+        else { throw XCTSkip("prepare returned tokens") }
+        var logits = [prompt.logits[0, -1].asType(.float32)]
+        var state: LMOutput.State? = nil
+        for step in 0 ..< 3 {
+            if step == 1 { try await between() }
+            let out = model(
+                LMInput.Text(tokens: MLXArray([Int32(tokens[step])]))[text: .newAxis],
+                cache: cache, state: state)
+            state = out.state
+            logits.append(out.logits[0, -1].asType(.float32))
+        }
+        eval(logits)
+        return logits
+    }
+
+    /// A tiny MiniCPM-V 4.7 and a tiny Qwen3.5 with their processors, and an image size.
+    private func bothModels() async throws -> [(
+        any LanguageModel, any UserInputProcessor, ModelContext, (Int, Int)
+    )] {
+        let minicpm = try makeMiniCPM()
+        let minicpmProcessor = try await VLMProcessorTypeRegistry.shared.createModel(
+            configuration: Data(MiniCPMVFixtures.mlxV47Preprocessor.utf8),
+            processorType: "MiniCPMV4_7Processor", tokenizer: CharTokenizer())
+        let qwen = try makeQwen35()
+        let qwenProcessor = try await VLMProcessorTypeRegistry.shared.createModel(
+            configuration: Data(qwenPreprocessor.utf8), processorType: "Qwen3VLProcessor",
+            tokenizer: QwenTokenizer())
+        return [
+            (
+                minicpm, minicpmProcessor,
+                ModelContext(
+                    configuration: ModelConfiguration(id: "test/minicpm"), model: minicpm,
+                    processor: minicpmProcessor, tokenizer: CharTokenizer()),
+                (1000, 700)
+            ),
+            (
+                qwen, qwenProcessor,
+                ModelContext(
+                    configuration: ModelConfiguration(id: "test/qwen35"), model: qwen,
+                    processor: qwenProcessor, tokenizer: QwenTokenizer()),
+                (320, 256)
+            ),
+        ]
     }
 
     private func assertClose(

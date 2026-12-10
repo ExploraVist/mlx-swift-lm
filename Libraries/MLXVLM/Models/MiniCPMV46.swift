@@ -675,18 +675,10 @@ public class MiniCPMV46: Module, VLMModel {
         }
 
         let typedCache: [KVCache?]? = cache.isEmpty ? nil : cache.map { $0 }
-        // Prefix cache stage B: continue from the prefix's rope delta, which a prepare in
-        // between (another request) may have replaced.
-        if input.image == nil, let arm = armedContinuation,
-            arm.matches(cache, offset: languageModel.cacheOffset(typedCache))
-        {
-            armedContinuation = nil
-            if case .ropeDelta(let delta) = arm.state { ropeDelta = delta }
-        }
         var positionIds: MLXArray? = nil
         if config.usesCanvasRoPE {
             positionIds = try canvasPositionIds(
-                inputIds: inputIds, frames: input.image?.frames ?? [],
+                inputIds: inputIds, frames: input.image?.frames ?? [], cache: cache,
                 cacheOffset: languageModel.cacheOffset(typedCache))
         }
         let logits = languageModel(
@@ -695,29 +687,33 @@ public class MiniCPMV46: Module, VLMModel {
         return .logits(LMOutput(logits: logits))
     }
 
-    /// 4.7 canvas M-RoPE: `max(position) + 1 - length` of the prompt, so decode steps use
-    /// `cacheOffset + ropeDelta` on all three axes. Kept on the model rather than in
-    /// `LMOutput.State` because `TokenIterator.prepare` drops the state of a `.logits`
-    /// prepare result. Set by every `prepare`; always 0 for 4.6.
-    private(set) var ropeDelta = 0
+    /// 4.7 canvas M-RoPE: `max(position) + 1 - length` of the prompts in each cache, so
+    /// decode steps use `cacheOffset + ropeDelta` on all three axes. Kept per cache rather
+    /// than in `LMOutput.State` because `TokenIterator.prepare` drops the state of a `.logits`
+    /// prepare result, and not on the model, so a prepare for one request (a prefix cache
+    /// stage A for the next photo) cannot move the positions of an answer still being
+    /// decoded from another cache. Never set for 4.6 (delta 0).
+    private let ropeDeltas = CacheKeyedStore<Int>()
 
-    /// Prefix cache stage B's rope delta, for the prepare that continues the armed cache.
-    private var armedContinuation: PrefixContinuationArm?
+    /// The rope delta of the prompts in `cache` (0 before its first prepare).
+    func ropeDelta(for cache: [any KVCache]?) -> Int {
+        ropeDeltas.value(for: cache) ?? 0
+    }
 
-    /// Prompt positions [3, 1, L] for canvas M-RoPE; updates `ropeDelta`.
+    /// Prompt positions [3, 1, L] for canvas M-RoPE; updates the rope delta of `cache`.
     ///
-    /// A prompt that continues a non-empty cache (multi-turn reuse) is laid out on its own
-    /// and shifted past the positions already in the cache.
-    private func canvasPositionIds(inputIds: MLXArray, frames: [THW], cacheOffset: Int) throws
-        -> MLXArray
-    {
+    /// A prompt that continues a non-empty cache (multi-turn reuse, or prefix cache stage B)
+    /// is laid out on its own and shifted past the positions already in the cache.
+    private func canvasPositionIds(
+        inputIds: MLXArray, frames: [THW], cache: [any KVCache], cacheOffset: Int
+    ) throws -> MLXArray {
         let ids = inputIds[0].asArray(Int32.self).map(Int.init)
         let (positions, delta) = try MiniCPMVCanvasRoPE.positionIds(
             inputIds: ids, grids: frames.map { ($0.h, $0.w) }, markers: config.canvasMarkers,
             mergeFactor: config.canvasMergeFactor)
-        let priorDelta = cacheOffset > 0 ? ropeDelta : 0
+        let priorDelta = cacheOffset > 0 ? ropeDelta(for: cache) : 0
         let base = cacheOffset + priorDelta
-        ropeDelta = priorDelta + delta
+        ropeDeltas.set(priorDelta + delta, for: cache)
         let flat = positions.flatMap { $0.map { Int32($0 + base) } }
         return MLXArray(flat, [3, 1, ids.count])
     }
@@ -728,7 +724,7 @@ public class MiniCPMV46: Module, VLMModel {
         let typedCache: [KVCache?]? = cache.map { c in c.map { $0 } }
         let logits = languageModel(
             input.tokens, inputsEmbeds: nil, cache: typedCache,
-            ropeDelta: config.usesCanvasRoPE ? ropeDelta : 0)
+            ropeDelta: config.usesCanvasRoPE ? ropeDelta(for: cache) : 0)
         return LMOutput(logits: logits)
     }
 
@@ -845,13 +841,8 @@ extension MiniCPMV46: PrefixCacheModel {
         return PromptPositions(positions: positions, ropeDelta: delta)
     }
 
-    func prefixPositionState(after output: LMOutput) -> PrefixPositionState {
-        .ropeDelta(ropeDelta)
-    }
-
-    func armContinuation(_ arm: PrefixContinuationArm) {
-        armedContinuation = arm
-    }
+    /// The rope delta is already kept per cache by `prepare`.
+    func keepPrefixPositions(cache: [KVCache], offset: Int, output: LMOutput) {}
 }
 
 // MARK: - Processor

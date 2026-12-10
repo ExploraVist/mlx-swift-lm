@@ -1092,14 +1092,13 @@ public class Qwen35: Module, VLMModel {
         try loadHalf(.language)
 
         let typedCache = castCache(cache)
-        // Prefix cache stage B: a text-only prompt that continues the armed cache places its
+        // Prefix cache stage B: a text-only prompt that continues a stage A cache places its
         // tokens after the prefix's M-RoPE positions, which TokenIterator does not keep.
         var continuationState: LMOutput.State?
-        if pixelValues == nil, let arm = armedContinuation,
-            arm.matches(cache, offset: typedCache?[languageModel.model.faIdx].offset ?? 0)
-        {
-            armedContinuation = nil
-            if case .state(let state) = arm.state { continuationState = state }
+        if pixelValues == nil, let pending = prefixStates.take(cache) {
+            if pending.offset == typedCache?[languageModel.model.faIdx].offset {
+                continuationState = pending.state
+            }
         }
         let output = withPreparedCache(cache, lengths: input.text.sequenceLengths) {
             languageModel(
@@ -1121,8 +1120,9 @@ public class Qwen35: Module, VLMModel {
         return .logits(output)
     }
 
-    /// Prefix cache stage B's M-RoPE state, for the prepare that continues the armed cache.
-    private var armedContinuation: PrefixContinuationArm?
+    /// M-RoPE state of each prefix cache's stage A, for the stage B prepare that continues
+    /// that cache from `offset`. Per cache, so several prefixes can wait at once.
+    private let prefixStates = CacheKeyedStore<(offset: Int, state: LMOutput.State?)>()
 
     public func callAsFunction(
         _ input: LMInput.Text, cache: [any KVCache]?, state: LMOutput.State?
@@ -1259,11 +1259,7 @@ extension Qwen35: PrefixCacheModel {
             positions: rows, ropeDelta: deltas.reshaped(-1)[0].asType(.int32).item(Int.self))
     }
 
-    func prefixPositionState(after output: LMOutput) -> PrefixPositionState {
-        .state(output.state)
-    }
-
-    func armContinuation(_ arm: PrefixContinuationArm) {
-        armedContinuation = arm
+    func keepPrefixPositions(cache: [KVCache], offset: Int, output: LMOutput) {
+        prefixStates.set((offset, output.state), for: cache)
     }
 }

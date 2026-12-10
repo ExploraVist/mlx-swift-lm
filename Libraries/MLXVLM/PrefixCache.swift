@@ -156,11 +156,10 @@ public enum PrefixCache {
             text: .init(tokens: MLXArray(tokens[..<k].map { Int32($0) })[.newAxis, 0...]),
             image: image)
         let cache = model.newCache(parameters: parameters)
-        let state: PrefixPositionState
         switch try model.prepare(prefixInput, cache: cache, windowSize: nil) {
         case .logits(let output):
             eval(output.logits)
-            state = model.prefixPositionState(after: output)
+            model.keepPrefixPositions(cache: cache, offset: k, output: output)
         case .tokens(let rest):
             throw Failure.incompletePrefill(rest.tokens.size)
         }
@@ -168,7 +167,7 @@ public enum PrefixCache {
 
         return PreparedPrefix(
             prompt: prompt, tokens: Array(tokens[..<k]), cache: cache, imageFrames: frames,
-            positionState: state, model: model)
+            model: model)
     }
 
     /// Stage B: the input and cache that prefill only the question and the rest of the turn.
@@ -184,7 +183,7 @@ public enum PrefixCache {
         guard let model = context.model as? any PrefixCacheModel,
             let renderer = context.processor as? any PromptTokenRendering
         else { return nil }
-        guard ObjectIdentifier(model) == prefix.modelID else { throw Failure.differentModel }
+        guard prefix.model === model else { throw Failure.differentModel }
 
         let full = try renderer.promptTokens(input: prefix.prompt.userInput(question: question))
         let k = prefix.tokens.count
@@ -192,8 +191,6 @@ public enum PrefixCache {
             try isExactSplit(model: model, tokens: full, split: k, frames: prefix.imageFrames)
         else { return nil }
 
-        model.armContinuation(
-            PrefixContinuationArm(cache: prefix.cache, offset: k, state: prefix.positionState))
         prefix.isUsed = true
         let rest = MLXArray(full[k...].map { Int32($0) })[.newAxis, 0...]
         return Continuation(
@@ -238,7 +235,11 @@ public enum PrefixCache {
 ///
 /// Holds the cache (the image and prefix tokens' keys and values) until it is released, so
 /// drop it once the question is answered or abandoned. Dropping it unused is safe: nothing
-/// else refers to it. Not thread safe: use it only inside `ModelContainer.perform`.
+/// else refers to it. Call the `PrefixCache` functions inside `ModelContainer.perform`.
+///
+/// The position state of the prefix is kept per cache, not per model, so stage A for the
+/// next photo can run while an earlier answer is still being generated, and several
+/// prefixes can wait for stage B at once.
 public final class PreparedPrefix: @unchecked Sendable {
     /// The prompt it was made from; `prompt.userInput(question:)` is the one-pass fallback.
     public let prompt: PrefixCache.Prompt
@@ -251,19 +252,19 @@ public final class PreparedPrefix: @unchecked Sendable {
     /// True once stage B ran: the cache then holds the answer too.
     public internal(set) var isUsed = false
 
-    let positionState: PrefixPositionState
-    let modelID: ObjectIdentifier
+    /// Weak, so an unloaded model is not kept alive and a model reloaded at the same
+    /// address is not taken for it.
+    private(set) weak var model: AnyObject?
 
     init(
         prompt: PrefixCache.Prompt, tokens: [Int], cache: [KVCache], imageFrames: [THW],
-        positionState: PrefixPositionState, model: any PrefixCacheModel
+        model: any PrefixCacheModel
     ) {
         self.prompt = prompt
         self.tokens = tokens
         self.cache = cache
         self.imageFrames = imageFrames
-        self.positionState = positionState
-        self.modelID = ObjectIdentifier(model)
+        self.model = model
     }
 }
 
@@ -276,45 +277,59 @@ struct PromptPositions: Equatable {
     var ropeDelta: Int
 }
 
-/// What a model keeps from the stage A prefill to place the stage B tokens.
-enum PrefixPositionState {
-    /// MiniCPM-V: the rope delta the model otherwise keeps only until the next prepare.
-    case ropeDelta(Int)
-    /// Qwen3.5: the M-RoPE state (position ids and deltas) of the prefix, which
-    /// `TokenIterator` drops after a prepare.
-    case state(LMOutput.State?)
-}
+/// Values kept per KV cache, keyed by the cache's first layer object and held weakly: an
+/// entry goes away with its cache. Thread safe, because a generation task decodes outside
+/// `ModelContainer.perform` while another request may prepare.
+///
+/// Hybrid models (MiniCPM-V, Qwen3.5) start with a linear-attention layer, whose cache
+/// object is never replaced (KV quantization replaces only attention caches).
+final class CacheKeyedStore<Value>: @unchecked Sendable {
+    private struct Entry {
+        weak var key: AnyObject?
+        var value: Value
+    }
+    private var entries: [Entry] = []
+    private let lock = NSLock()
 
-/// Stage B's position state, waiting for the prepare that continues `cache`.
-/// Holds the cache weakly: an arm whose cache was dropped matches nothing.
-struct PrefixContinuationArm {
-    private weak var cache: AnyObject?
-    let offset: Int
-    let state: PrefixPositionState
-
-    init(cache: [KVCache], offset: Int, state: PrefixPositionState) {
-        self.cache = cache[0] as AnyObject
-        self.offset = offset
-        self.state = state
+    private func key(_ cache: [any KVCache]?) -> AnyObject? {
+        cache?.first.map { $0 as AnyObject }
     }
 
-    /// True for the prefill that continues the armed cache from where stage A left it.
-    func matches(_ cache: [any KVCache], offset: Int) -> Bool {
-        guard let armed = self.cache, let first = cache.first else { return false }
-        return (first as AnyObject) === armed && offset == self.offset
+    func value(for cache: [any KVCache]?) -> Value? {
+        guard let key = key(cache) else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        return entries.first { $0.key === key }?.value
+    }
+
+    /// Sets (or with nil removes) the value for `cache`.
+    func set(_ value: Value?, for cache: [any KVCache]?) {
+        guard let key = key(cache) else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        entries.removeAll { $0.key == nil || $0.key === key }
+        if let value { entries.append(Entry(key: key, value: value)) }
+    }
+
+    /// Returns and removes the value for `cache`.
+    func take(_ cache: [any KVCache]?) -> Value? {
+        guard let key = key(cache) else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        guard let i = entries.firstIndex(where: { $0.key === key }) else { return nil }
+        return entries.remove(at: i).value
     }
 }
 
 /// A model with a prefix cache. Its `prepare` must, for a text-only input that continues a
-/// cache armed with `armContinuation`, place the tokens at `index + ropeDelta` of the prefix
-/// (see `PrefixCache.stitchedPositions`).
+/// stage A cache, place the tokens at `index + ropeDelta` of the prefix (see
+/// `PrefixCache.stitchedPositions`).
 protocol PrefixCacheModel: LanguageModel, AnyObject {
     /// Token id of the image placeholders in the prompt.
     var prefixImageTokenId: Int { get }
     /// Positions of `tokens` prefilled in one prepare from an empty cache.
     func promptPositions(tokens: [Int], frames: [THW]) throws -> PromptPositions
-    /// The position state after the stage A prepare that returned `output`.
-    func prefixPositionState(after output: LMOutput) -> PrefixPositionState
-    /// Hand the prefix's position state to the next prepare that continues its cache.
-    func armContinuation(_ arm: PrefixContinuationArm)
+    /// Called after the stage A prepare that filled `cache` up to `offset` and returned
+    /// `output`: keep what the stage B prepare of that cache needs.
+    func keepPrefixPositions(cache: [KVCache], offset: Int, output: LMOutput)
 }
