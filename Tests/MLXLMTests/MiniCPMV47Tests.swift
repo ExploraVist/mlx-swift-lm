@@ -327,7 +327,7 @@ final class MiniCPMV47Tests: XCTestCase {
         let processor = try await makeProcessor("MiniCPMV4_7Processor", tokenizer: tokenizer)
         let input = try await processor.prepare(input: imageInput(prompt: " Hi \n"))
         let ids = input.text.tokens.reshaped(-1).asArray(Int32.self).map(Int.init)
-        let want =
+        let want: [Int] =
             [sliceEnd] + tokenizer.encode(text: "\n Hi", addSpecialTokens: false) + [248_046]
         XCTAssertTrue(ids.indices.contains { i in Array(ids[i...].prefix(want.count)) == want })
     }
@@ -340,11 +340,12 @@ final class MiniCPMV47Tests: XCTestCase {
             input: UserInput(chat: [.system("Be brief."), .system("Ignored."), .user(" Hi ")]))
         let ids = input.text.tokens.reshaped(-1).asArray(Int32.self).map(Int.init)
         let nl = tokenizer.encode(text: "\n", addSpecialTokens: false)
-        let want =
-            [248_045] + tokenizer.encode(text: "system\nBe brief.", addSpecialTokens: false)
-            + [248_046] + nl + [248_045] + tokenizer.encode(text: "user\nHi", addSpecialTokens: false)
-            + [248_046] + nl + [248_045]
-            + tokenizer.encode(text: "assistant\n<think>\n\n</think>\n\n", addSpecialTokens: false)
+        var want: [Int] = [248_045]
+        want += tokenizer.encode(text: "system\nBe brief.", addSpecialTokens: false)
+        want += [248_046] + nl + [248_045]
+        want += tokenizer.encode(text: "user\nHi", addSpecialTokens: false)
+        want += [248_046] + nl + [248_045]
+        want += tokenizer.encode(text: "assistant\n<think>\n\n</think>\n\n", addSpecialTokens: false)
         XCTAssertEqual(ids, want)
     }
 
