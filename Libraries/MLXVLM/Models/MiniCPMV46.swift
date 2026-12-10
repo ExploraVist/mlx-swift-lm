@@ -1021,7 +1021,9 @@ public final class MiniCPMVProcessor: UserInputProcessor {
         case .chat(let messages):
             texts = messages.filter { $0.role == .system }.map { $0.content }
         }
-        guard let text = texts.last, !text.isEmpty else { return nil }
+        // Trimmed, as the chat template trims each message's content.
+        guard let text = texts.last?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty
+        else { return nil }
         return text
     }
 
@@ -1035,7 +1037,8 @@ public final class MiniCPMVProcessor: UserInputProcessor {
     // MARK: UserInputProcessor
 
     public func prepare(input: UserInput) async throws -> LMInput {
-        let prompt = extractText(input)
+        // The chat template trims each message's content, so do the same.
+        let prompt = extractText(input).trimmingCharacters(in: .whitespacesAndNewlines)
 
         // Text-only path
         if input.images.isEmpty {
@@ -1140,7 +1143,8 @@ public final class MiniCPMVProcessor: UserInputProcessor {
             }
         }
 
-        ids += encode(close + "\n" + prompt)
+        // An image-only user turn ends right after the image, as the template's trim leaves it.
+        ids += encode(prompt.isEmpty ? close : close + "\n" + prompt)
         ids += [imEndId]
         ids += encode("\n")
         ids += [imStartId]
