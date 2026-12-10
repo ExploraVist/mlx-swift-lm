@@ -25,7 +25,10 @@ public enum VLMResidency: Sendable, Equatable {
 }
 
 /// A VLM that can switch its residency after loading. Call it inside `ModelContainer.perform`,
-/// so no request runs while it changes. `weightsDirectory` is the folder it was loaded from.
+/// so no request runs while it changes. `perform` alone is not enough: a request whose stream
+/// was dropped can still run a decode step, so the caller must first wait for that request's
+/// generation task to end. `weightsDirectory` is the folder it was loaded from. Dynamic
+/// residency does not support LoRA adapters, because the reload reads only the model's files.
 public protocol ResidencySwitchable: AnyObject {
     var residency: VLMResidency { get }
     func setResidency(_ residency: VLMResidency, weightsDirectory: URL) throws
@@ -48,10 +51,14 @@ enum HalfResidency {
     static func release(_ model: Module, prefixes: [String]) throws -> Released {
         let selected = model.parameters().flattened()
             .filter { entry in prefixes.contains { entry.0.hasPrefix($0) } }
+        // Read the shapes first: `update` swaps the contents of these same arrays in place,
+        // so after it every one of them has the placeholder's shape.
+        let released = Dictionary(
+            selected.map { ($0.0, $0.1.shape) }, uniquingKeysWith: { a, _ in a })
         let placeholders = selected.map { ($0.0, MLXArray.zeros([1], dtype: $0.1.dtype)) }
         try model.update(parameters: ModuleParameters.unflattened(placeholders), verify: .none)
         Memory.clearCache()
-        return Dictionary(selected.map { ($0.0, $0.1.shape) }, uniquingKeysWith: { a, _ in a })
+        return released
     }
 
     /// Reads the tensors under `prefixes` back from the safetensors in `directory`, with the
