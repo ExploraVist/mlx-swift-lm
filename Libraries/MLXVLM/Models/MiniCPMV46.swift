@@ -856,8 +856,11 @@ public final class MiniCPMVProcessor: UserInputProcessor {
     ) {
         let resized = MediaProcessing.resampleBicubic(
             image, to: CGSize(width: size.w, height: size.h))
+        // Core Image renders in its linear working space; the model was trained on
+        // sRGB-encoded pixels (as the Python processor reads them), so put the sRGB
+        // tone curve back before reading the values, as Qwen25VL does.
         // [1, C, H, W] float32 0...1
-        var array = MediaProcessing.asMLXArray(resized)
+        var array = MediaProcessing.asMLXArray(MediaProcessing.inSRGBToneCurveSpace(resized))
         array = (array - 0.5) / 0.5
         // -> [H, W, C]
         array = array[0].transposed(1, 2, 0)
