@@ -34,29 +34,45 @@ public protocol ResidencySwitchable: AnyObject {
 enum HalfResidency {
     enum Failure: Error {
         case noWeightsDirectory
+        /// The files did not hold every released tensor at its released shape, so the
+        /// placeholders stay and the half stays released.
+        case incompleteReload(missing: [String])
     }
 
+    /// The name and shape of every parameter that `release` replaced.
+    typealias Released = [String: [Int]]
+
     /// Replaces every parameter under `prefixes` with a one-element placeholder of the same
-    /// dtype, then gives the freed buffers back to the system.
-    static func release(_ model: Module, prefixes: [String]) throws {
-        let placeholders = model.parameters().flattened()
+    /// dtype, then gives the freed buffers back to the system. Returns what it replaced, so
+    /// `load` can check that the reload covers all of it.
+    static func release(_ model: Module, prefixes: [String]) throws -> Released {
+        let selected = model.parameters().flattened()
             .filter { entry in prefixes.contains { entry.0.hasPrefix($0) } }
-            .map { ($0.0, MLXArray.zeros([1], dtype: $0.1.dtype)) }
+        let placeholders = selected.map { ($0.0, MLXArray.zeros([1], dtype: $0.1.dtype)) }
         try model.update(parameters: ModuleParameters.unflattened(placeholders), verify: .none)
         Memory.clearCache()
+        return Dictionary(selected.map { ($0.0, $0.1.shape) }, uniquingKeysWith: { a, _ in a })
     }
 
     /// Reads the tensors under `prefixes` back from the safetensors in `directory`, with the
     /// same `sanitize` as `loadWeights`. The loader maps the files lazily, so only the selected
     /// tensors are read.
+    ///
+    /// It finds the files as `loadWeights` does (recursively, in enumeration order), and it
+    /// throws `incompleteReload` before it changes the model when the files do not hold every
+    /// tensor in `released` at its shape.
     static func load(
-        _ model: Module, prefixes: [String], directory: URL,
+        _ model: Module, prefixes: [String], released: Released, directory: URL,
         sanitize: ([String: MLXArray], [String: String]) -> [String: MLXArray]
     ) throws {
-        let files = ((try? FileManager.default.contentsOfDirectory(
-            at: directory, includingPropertiesForKeys: nil)) ?? [])
-            .filter { $0.pathExtension == "safetensors" }
-            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        guard
+            let enumerator = FileManager.default.enumerator(
+                at: directory, includingPropertiesForKeys: nil)
+        else { throw Failure.noWeightsDirectory }
+        var files = [URL]()
+        for case let url as URL in enumerator where url.pathExtension == "safetensors" {
+            files.append(url)
+        }
         var weights = [String: MLXArray]()
         var metadata = [String: String]()
         for url in files {
@@ -67,6 +83,8 @@ enum HalfResidency {
         let subset = sanitize(weights, metadata)
             .filter { entry in prefixes.contains { entry.key.hasPrefix($0) } }
         weights.removeAll()
+        let missing = released.filter { key, shape in subset[key]?.shape != shape }.keys.sorted()
+        guard missing.isEmpty else { throw Failure.incompleteReload(missing: missing) }
         eval(Array(subset.values))
         try model.update(
             parameters: ModuleParameters.unflattened(subset.map { ($0.key, $0.value) }),

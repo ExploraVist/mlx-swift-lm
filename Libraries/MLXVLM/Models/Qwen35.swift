@@ -942,8 +942,8 @@ public class Qwen35: Module, VLMModel {
         }
     }
 
-    /// Halves whose parameters are placeholders now.
-    private var releasedHalves: Set<Half> = []
+    /// Halves whose parameters are placeholders now, with the name and shape of each.
+    private var releasedHalves: [Half: HalfResidency.Released] = [:]
 
     /// The dtype the vision features are cast to: the text embedding's output dtype, read from
     /// the (possibly quantized) table, whose placeholders keep their dtype when released.
@@ -953,18 +953,17 @@ public class Qwen35: Module, VLMModel {
     }
 
     private func releaseHalf(_ half: Half) throws {
-        guard !releasedHalves.contains(half) else { return }
-        try HalfResidency.release(self, prefixes: half.prefixes)
-        releasedHalves.insert(half)
+        guard releasedHalves[half] == nil else { return }
+        releasedHalves[half] = try HalfResidency.release(self, prefixes: half.prefixes)
     }
 
     private func loadHalf(_ half: Half) throws {
-        guard releasedHalves.contains(half) else { return }
+        guard let released = releasedHalves[half] else { return }
         guard let weightsDirectory else { throw HalfResidency.Failure.noWeightsDirectory }
         try HalfResidency.load(
-            self, prefixes: half.prefixes, directory: weightsDirectory,
+            self, prefixes: half.prefixes, released: released, directory: weightsDirectory,
             sanitize: { self.sanitize(weights: $0, metadata: $1) })
-        releasedHalves.remove(half)
+        releasedHalves[half] = nil
     }
 
     private func mergeInputIdsWithImageFeatures(
@@ -1073,6 +1072,9 @@ public class Qwen35: Module, VLMModel {
                 textEmbeds = languageModel.model.embedTokens(inputIds)
                 visionFeatures = features
             } else {
+                // A failed switch or a failed dynamic request can leave a half released.
+                try loadHalf(.vision)
+                try loadHalf(.language)
                 textEmbeds = languageModel.model.embedTokens(inputIds)
                 let (visionHidden, _) = visionModel(pixelValues, gridTHW: frames)
                 visionFeatures = visionHidden.asType(textEmbeds.dtype)
@@ -1213,9 +1215,13 @@ extension Qwen35: ResidencySwitchable {
     /// `.dynamic` frees the vision tower now; each image request then loads it, releases the
     /// language model for the vision step, and loads the language model back for the answer.
     /// `.allLoaded` loads back whatever is released.
+    ///
+    /// The caller must make sure no generation still runs on this model, including a decode
+    /// step of a cancelled request: a dynamic request replaces the language weights in place.
     public func setResidency(_ residency: VLMResidency, weightsDirectory: URL) throws {
         self.weightsDirectory = weightsDirectory
-        self.residency = residency
+        // The new residency counts only once its loads succeed, so a failed switch back to
+        // `.allLoaded` leaves `.dynamic`, whose requests load what they need.
         switch residency {
         case .dynamic:
             try releaseHalf(.vision)
@@ -1223,5 +1229,6 @@ extension Qwen35: ResidencySwitchable {
             try loadHalf(.vision)
             try loadHalf(.language)
         }
+        self.residency = residency
     }
 }
