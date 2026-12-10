@@ -789,7 +789,8 @@ enum Qwen35Language {
             positionIds providedPositionIds: MLXArray? = nil,
             pixelValues: MLXArray? = nil,
             imageGridTHW: [THW]? = nil,
-            videoGridTHW: [THW]? = nil
+            videoGridTHW: [THW]? = nil,
+            lastPositionOnly: Bool = false
         ) -> LMOutput {
             var state = state ?? .init()
 
@@ -871,6 +872,11 @@ enum Qwen35Language {
                 cache: cache,
                 positionIds: positionIds
             )
+            // A prompt's logits: generation reads only the last row, so skip the
+            // [B, L, vocab] array for every other row (ML-RND vlm-bench/safety R24).
+            if lastPositionOnly, out.dim(1) > 1 {
+                out = out[0..., (out.dim(1) - 1)..., 0...]
+            }
 
             if let lmHead {
                 out = lmHead(out)
@@ -1036,7 +1042,10 @@ public class Qwen35: Module, VLMModel {
                 positionIds: nil,
                 pixelValues: pixelValues,
                 imageGridTHW: imageFrames,
-                videoGridTHW: videoFrames
+                videoGridTHW: videoFrames,
+                // The token iterator samples the prompt's last row only. With a padding
+                // mask the last row may be padding, so keep every row then.
+                lastPositionOnly: input.text.mask == nil
             )
         }
 
