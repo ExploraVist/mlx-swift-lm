@@ -544,14 +544,25 @@ enum Qwen3VLVision {
             keys = keys.reshaped(1, sequenceLength, numHeads, headDim).transposed(0, 2, 1, 3)
             values = values.reshaped(1, sequenceLength, numHeads, headDim).transposed(0, 2, 1, 3)
 
-            var mask = ones([1, sequenceLength, sequenceLength], dtype: queries.dtype)
-            mask = mask * MLXArray(-1e9, dtype: queries.dtype)
-
+            // One image is one segment, so the block-diagonal mask would be all zeros: pass no
+            // mask. Same result, without a [1, L, L] mask and the masked kernel's extra
+            // [1, heads, L, L] buffer per block (703 MiB at L = 4800 in bf16; about 1.85 GB
+            // alive at once over 24 blocks). On an iPhone 18 Pro this took Qwen3.5-4B at
+            // 1.24 MP from a 6.3 GB peak (killed by iOS) to 4.4 to 4.9 GB, and the vision
+            // step from 1.25 s to 0.75 s (ExploraVist ML-RND vlm-bench/safety R21).
             let seqlens = cuSeqlens.asArray(Int.self)
-            for idx in 1 ..< seqlens.count {
-                let start = seqlens[idx - 1]
-                let end = seqlens[idx]
-                mask[0..., start ..< end, start ..< end] = MLXArray(0, dtype: queries.dtype)
+            let maskMode: MLXFast.ScaledDotProductAttentionMaskMode
+            if seqlens.count <= 2 {
+                maskMode = .none
+            } else {
+                var mask = ones([1, sequenceLength, sequenceLength], dtype: queries.dtype)
+                mask = mask * MLXArray(-1e9, dtype: queries.dtype)
+                for idx in 1 ..< seqlens.count {
+                    let start = seqlens[idx - 1]
+                    let end = seqlens[idx]
+                    mask[0..., start ..< end, start ..< end] = MLXArray(0, dtype: queries.dtype)
+                }
+                maskMode = .array(mask)
             }
 
             let attended = MLXFast.scaledDotProductAttention(
@@ -559,7 +570,7 @@ enum Qwen3VLVision {
                 keys: keys,
                 values: values,
                 scale: scale,
-                mask: .array(mask)
+                mask: maskMode
             )
             .transposed(0, 2, 1, 3)
             .reshaped(sequenceLength, -1)

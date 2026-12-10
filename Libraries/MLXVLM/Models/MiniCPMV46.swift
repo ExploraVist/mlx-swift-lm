@@ -526,7 +526,8 @@ private final class MiniCPMV46LanguageModel: Module {
         inputsEmbeds: MLXArray? = nil,
         cache: [KVCache?]? = nil,
         positionIds: MLXArray? = nil,
-        ropeDelta: Int = 0
+        ropeDelta: Int = 0,
+        lastPositionOnly: Bool = false
     ) -> MLXArray {
         let inputs2d = inputs.ndim == 1 ? inputs.expandedDimensions(axis: 0) : inputs
         let batch = inputs2d.dim(0)
@@ -543,6 +544,12 @@ private final class MiniCPMV46LanguageModel: Module {
 
         var out = model(
             inputs2d, inputsEmbeds: inputsEmbeds, cache: cache, positionIds: positions)
+        // A prompt's logits: the token iterator samples only the last row, so skip the
+        // [B, L, vocab] array for the other rows. On an iPhone 18 Pro this cut the footprint
+        // by about 0.7 GB with the same greedy answers (ML-RND vlm-bench/safety R24).
+        if lastPositionOnly, out.dim(1) > 1 {
+            out = out[0..., (out.dim(1) - 1)..., 0...]
+        }
 
         if let lmHead {
             out = lmHead(out)
@@ -675,7 +682,8 @@ public class MiniCPMV46: Module, VLMModel {
                 cacheOffset: languageModel.cacheOffset(typedCache))
         }
         let logits = languageModel(
-            inputIds, inputsEmbeds: inputEmbeddings, cache: typedCache, positionIds: positionIds)
+            inputIds, inputsEmbeds: inputEmbeddings, cache: typedCache, positionIds: positionIds,
+            lastPositionOnly: true)
         return .logits(LMOutput(logits: logits))
     }
 
