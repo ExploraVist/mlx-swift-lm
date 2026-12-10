@@ -286,21 +286,22 @@ enum PrefixPositionState {
 }
 
 /// Stage B's position state, waiting for the prepare that continues `cache`.
+/// Holds the cache weakly: an arm whose cache was dropped matches nothing.
 struct PrefixContinuationArm {
-    let cache: ObjectIdentifier
+    private weak var cache: AnyObject?
     let offset: Int
     let state: PrefixPositionState
 
     init(cache: [KVCache], offset: Int, state: PrefixPositionState) {
-        self.cache = ObjectIdentifier(cache[0] as AnyObject)
+        self.cache = cache[0] as AnyObject
         self.offset = offset
         self.state = state
     }
 
     /// True for the prefill that continues the armed cache from where stage A left it.
     func matches(_ cache: [any KVCache], offset: Int) -> Bool {
-        !cache.isEmpty && ObjectIdentifier(cache[0] as AnyObject) == self.cache
-            && offset == self.offset
+        guard let armed = self.cache, let first = cache.first else { return false }
+        return (first as AnyObject) === armed && offset == self.offset
     }
 }
 

@@ -53,7 +53,8 @@ final class PrefixCacheTests: XCTestCase {
         let frames = [THW(1, 8, 8)] + Array(repeating: THW(1, 4, 4), count: 4)
 
         XCTAssertFalse(
-            try PrefixCache.isExactSplit(model: model, tokens: ids, split: afterImage, frames: frames))
+            try PrefixCache.isExactSplit(
+                model: model, tokens: ids, split: afterImage, frames: frames))
         let early = try PrefixCache.stitchedPositions(
             model: model, tokens: ids, split: afterImage, frames: frames)
         let full = try model.promptPositions(tokens: ids, frames: frames)
@@ -78,7 +79,8 @@ final class PrefixCacheTests: XCTestCase {
                 try PrefixCache.isExactSplit(model: model, tokens: ids, split: k, frames: frames),
                 "split \(k)")
         }
-        XCTAssertTrue(try PrefixCache.isExactSplit(model: model, tokens: ids, split: 8, frames: frames))
+        XCTAssertTrue(
+            try PrefixCache.isExactSplit(model: model, tokens: ids, split: 8, frames: frames))
     }
 
     func testQwenSplitAfterTheImageKeepsPositions() throws {
@@ -92,11 +94,13 @@ final class PrefixCacheTests: XCTestCase {
             XCTAssertTrue(
                 try PrefixCache.isExactSplit(model: model, tokens: ids, split: k, frames: frames))
             XCTAssertEqual(
-                try PrefixCache.stitchedPositions(model: model, tokens: ids, split: k, frames: frames),
+                try PrefixCache.stitchedPositions(
+                    model: model, tokens: ids, split: k, frames: frames),
                 full)
         }
         // The image must be wholly in the prefix.
-        XCTAssertFalse(try PrefixCache.isExactSplit(model: model, tokens: ids, split: 5, frames: frames))
+        XCTAssertFalse(
+            try PrefixCache.isExactSplit(model: model, tokens: ids, split: 5, frames: frames))
     }
 
     // MARK: - Stage A + stage B against one prepare
@@ -129,7 +133,8 @@ final class PrefixCacheTests: XCTestCase {
             let fullTokens = full.text.tokens.reshaped(-1).asArray(Int32.self).map(Int.init)
             let frames = try XCTUnwrap(full.image?.frames)
 
-            let oneShot = try decode(model: model, input: full, cache: model.newCache(parameters: nil))
+            let oneShot = try decode(
+                model: model, input: full, cache: model.newCache(parameters: nil))
             let oneShotDelta = model.ropeDelta
             _ = try model.prepare(other, cache: model.newCache(parameters: nil), windowSize: nil)
             XCTAssertNotEqual(model.ropeDelta, oneShotDelta)
@@ -174,7 +179,8 @@ final class PrefixCacheTests: XCTestCase {
             let full = try await processor.prepare(input: prompt.userInput(question: "What is it?"))
             let fullTokens = full.text.tokens.reshaped(-1).asArray(Int32.self).map(Int.init)
             let frames = try XCTUnwrap(full.image?.frames)
-            let oneShot = try decode(model: model, input: full, cache: model.newCache(parameters: nil))
+            let oneShot = try decode(
+                model: model, input: full, cache: model.newCache(parameters: nil))
 
             let next = try XCTUnwrap(
                 try PrefixCache.continuation(of: prefix, question: "What is it?", context: context))
@@ -222,6 +228,34 @@ final class PrefixCacheTests: XCTestCase {
             try PrefixCache.continuation(of: prefix, question: "Q", context: otherContext))
     }
 
+    /// A prefix dropped before or after stage B (without generating) leaves later requests
+    /// as they were.
+    func testDroppedPrefixChangesNothing() async throws {
+        let model = try makeQwen35()
+        let tokenizer = QwenTokenizer()
+        let processor = try await VLMProcessorTypeRegistry.shared.createModel(
+            configuration: Data(qwenPreprocessor.utf8), processorType: "Qwen3VLProcessor",
+            tokenizer: tokenizer)
+        let context = ModelContext(
+            configuration: ModelConfiguration(id: "test/qwen35"), model: model,
+            processor: processor, tokenizer: tokenizer)
+        let prompt = PrefixCache.Prompt(image: .ciImage(image(width: 320, height: 256)))
+        let input = try await processor.prepare(input: prompt.userInput(question: "Why?"))
+        let before = try decode(model: model, input: input, cache: model.newCache(parameters: nil))
+
+        do {
+            _ = try await PrefixCache.prepare(prompt, context: context)
+            let prepared = try await PrefixCache.prepare(prompt, context: context)
+            let prefix = try XCTUnwrap(prepared)
+            _ = try XCTUnwrap(
+                try PrefixCache.continuation(of: prefix, question: "Why?", context: context))
+        }
+        let after = try decode(
+            model: model, input: input, cache: model.newCache(parameters: nil),
+            tokens: before.tokens)
+        assertClose(after.logits, before.logits)
+    }
+
     /// The pixel-free token rendering equals the processor's tokens.
     func testPromptTokensMatchPrepare() async throws {
         let minicpm = try await VLMProcessorTypeRegistry.shared.createModel(
@@ -234,12 +268,16 @@ final class PrefixCacheTests: XCTestCase {
             for (w, h) in [(1000, 700), (640, 483), (300, 300), (2000, 600)] {
                 for prompt in ["", "What is it?"] {
                     let input = UserInput(
-                        chat: [.system("S"), .user(prompt, images: [.ciImage(image(width: w, height: h))])])
+                        chat: [
+                            .system("S"),
+                            .user(prompt, images: [.ciImage(image(width: w, height: h))]),
+                        ])
                     let prepared = try await processor.prepare(input: input)
                     let rendered = try XCTUnwrap(processor as? any PromptTokenRendering)
                         .promptTokens(input: input)
                     XCTAssertEqual(
-                        rendered, prepared.text.tokens.reshaped(-1).asArray(Int32.self).map(Int.init),
+                        rendered,
+                        prepared.text.tokens.reshaped(-1).asArray(Int32.self).map(Int.init),
                         "\(type(of: processor)) \(w)x\(h) \(prompt.debugDescription)")
                 }
             }

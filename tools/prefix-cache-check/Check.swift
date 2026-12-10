@@ -68,7 +68,9 @@ struct Check {
                 try await context.processor.prepare(input: warm.userInput(question: "Hi")),
                 cache: nil)
 
-            print("image\tquestion\tprefix/prompt\tmatch\tfirst_diff\tone_pass_s\tstage_a_s\tstage_b_s")
+            print(
+                "image\tquestion\tprefix/prompt\tmatch\tfirst_diff\tone_pass_s\tstage_a_s\tstage_b_s"
+            )
             for url in images {
                 let prompt = PrefixCache.Prompt(
                     system: system, image: .url(url), textBeforeQuestion: before,
@@ -109,9 +111,13 @@ struct Check {
                             url.lastPathComponent, question, prefix.tokens.count,
                             next.promptTokenCount, match ? "yes" : "NO",
                             diff.map(String.init) ?? "-", onePass, stageA, stageB))
-                    print("  one pass: \(context.tokenizer.decode(tokenIds: oneTokens).debugDescription)")
+                    print(
+                        "  one pass: \(context.tokenizer.decode(tokenIds: oneTokens).debugDescription)"
+                    )
                     if !match {
-                        print("  split:    \(context.tokenizer.decode(tokenIds: splitTokens).debugDescription)")
+                        print(
+                            "  split:    \(context.tokenizer.decode(tokenIds: splitTokens).debugDescription)"
+                        )
                         print("  one ids:   \(oneTokens)")
                         print("  split ids: \(splitTokens)")
                     }
