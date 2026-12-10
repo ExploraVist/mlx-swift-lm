@@ -54,8 +54,11 @@ public struct Qwen3VLProcessor: UserInputProcessor {
 
         let resampled = processed.map { MediaProcessing.resampleBicubic($0, to: targetSize) }
 
+        // Core Image works in linear light; the model expects sRGB-encoded pixels, as the
+        // Python processor reads them. Qwen25VL applies the same curve.
         let normalized =
             resampled
+            .map { MediaProcessing.inSRGBToneCurveSpace($0) }
             .map {
                 MediaProcessing.normalize(
                     $0,
