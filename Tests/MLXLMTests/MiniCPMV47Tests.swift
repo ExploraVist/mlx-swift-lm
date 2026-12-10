@@ -330,6 +330,13 @@ final class MiniCPMV47Tests: XCTestCase {
         let want: [Int] =
             [sliceEnd] + tokenizer.encode(text: "\n Hi", addSpecialTokens: false) + [248_046]
         XCTAssertTrue(ids.indices.contains { i in Array(ids[i...].prefix(want.count)) == want })
+
+        // A prompt of only spaces and newlines ends like an image-only turn.
+        let blank = try await processor.prepare(input: imageInput(prompt: " \n"))
+        let blankIds = blank.text.tokens.reshaped(-1).asArray(Int32.self).map(Int.init)
+        let end: [Int] = [sliceEnd, 248_046]
+        XCTAssertTrue(
+            blankIds.indices.contains { i in Array(blankIds[i...].prefix(end.count)) == end })
     }
 
     /// Text alone: the first system message, then the trimmed user text.
@@ -345,7 +352,8 @@ final class MiniCPMV47Tests: XCTestCase {
         want += [248_046] + nl + [248_045]
         want += tokenizer.encode(text: "user\nHi", addSpecialTokens: false)
         want += [248_046] + nl + [248_045]
-        want += tokenizer.encode(text: "assistant\n<think>\n\n</think>\n\n", addSpecialTokens: false)
+        want += tokenizer.encode(
+            text: "assistant\n<think>\n\n</think>\n\n", addSpecialTokens: false)
         XCTAssertEqual(ids, want)
     }
 
