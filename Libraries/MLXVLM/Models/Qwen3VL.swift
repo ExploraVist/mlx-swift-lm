@@ -163,6 +163,41 @@ public struct Qwen3VLProcessor: UserInputProcessor {
     }
 }
 
+extension Qwen3VLProcessor: PromptTokenRendering {
+    /// The token ids `prepare(input:)` gives for an image prompt, from the image sizes alone:
+    /// no pixels are made. Videos are not supported.
+    public func promptTokens(input: UserInput) throws -> [Int] {
+        guard !input.images.isEmpty, input.videos.isEmpty else {
+            throw PrefixCache.Failure.unsupportedInput("needs images and no video")
+        }
+        let messages = Qwen3VLMessageGenerator().generate(from: input)
+        let promptTokens = try tokenizer.applyChatTemplate(
+            messages: messages,
+            tools: input.tools,
+            additionalContext: input.additionalContext
+        )
+        // Same size rule as `preprocess(images:processing:)`; `patchify` gives one temporal
+        // patch per image.
+        let frames = try input.images.map { image -> THW in
+            let extent = MediaProcessing.apply(try image.asCIImage(), processing: input.processing)
+                .extent.size
+            let (height, width) = try QwenVL.targetSize(
+                height: Int(extent.height),
+                width: Int(extent.width),
+                factor: config.patchSize * config.mergeSize,
+                minPixels: config.size.minPixels,
+                maxPixels: config.size.maxPixels)
+            return THW(1, height / config.patchSize, width / config.patchSize)
+        }
+        return try QwenVL.replacePaddingTokens(
+            in: promptTokens,
+            frames: frames,
+            paddingToken: "<|image_pad|>",
+            mergeSize: config.mergeSize,
+            tokenizer: tokenizer)
+    }
+}
+
 public struct Qwen3VLProcessorConfiguration: Codable, Sendable {
 
     public struct Size: Codable, Sendable {

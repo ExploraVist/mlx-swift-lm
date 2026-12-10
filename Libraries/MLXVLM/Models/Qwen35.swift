@@ -1092,12 +1092,21 @@ public class Qwen35: Module, VLMModel {
         try loadHalf(.language)
 
         let typedCache = castCache(cache)
+        // Prefix cache stage B: a text-only prompt that continues the armed cache places its
+        // tokens after the prefix's M-RoPE positions, which TokenIterator does not keep.
+        var continuationState: LMOutput.State?
+        if pixelValues == nil, let arm = armedContinuation,
+            arm.matches(cache, offset: typedCache?[languageModel.model.faIdx].offset ?? 0)
+        {
+            armedContinuation = nil
+            if case .state(let state) = arm.state { continuationState = state }
+        }
         let output = withPreparedCache(cache, lengths: input.text.sequenceLengths) {
             languageModel(
                 inputIds,
                 inputsEmbeds: inputEmbeddings,
                 cache: typedCache,
-                state: nil,
+                state: continuationState,
                 mask: input.text.mask,
                 positionIds: nil,
                 pixelValues: pixelValues,
@@ -1111,6 +1120,9 @@ public class Qwen35: Module, VLMModel {
 
         return .logits(output)
     }
+
+    /// Prefix cache stage B's M-RoPE state, for the prepare that continues the armed cache.
+    private var armedContinuation: PrefixContinuationArm?
 
     public func callAsFunction(
         _ input: LMInput.Text, cache: [any KVCache]?, state: LMOutput.State?
@@ -1223,5 +1235,35 @@ extension Qwen35: ResidencySwitchable {
             try loadHalf(.vision)
             try loadHalf(.language)
         }
+    }
+}
+
+// MARK: - Prefix cache
+
+extension Qwen35: PrefixCacheModel {
+    var prefixImageTokenId: Int { config.imageTokenId }
+
+    func promptPositions(tokens: [Int], frames: [THW]) throws -> PromptPositions {
+        let (positions, deltas) = Qwen3VLLanguage.getRopeIndex(
+            inputIds: MLXArray(tokens.map { Int32($0) })[.newAxis, 0...],
+            imageGridTHW: frames,
+            videoGridTHW: nil,
+            spatialMergeSize: config.visionConfiguration.spatialMergeSize,
+            imageTokenId: config.imageTokenId,
+            videoTokenId: config.videoTokenId,
+            visionStartTokenId: config.visionStartTokenId)
+        // [3, 1, L] -> [3][L]
+        let flat = positions.asType(.int32).asArray(Int32.self).map(Int.init)
+        let rows = (0 ..< 3).map { Array(flat[($0 * tokens.count) ..< (($0 + 1) * tokens.count)]) }
+        return PromptPositions(
+            positions: rows, ropeDelta: deltas.reshaped(-1)[0].asType(.int32).item(Int.self))
+    }
+
+    func prefixPositionState(after output: LMOutput) -> PrefixPositionState {
+        .state(output.state)
+    }
+
+    func armContinuation(_ arm: PrefixContinuationArm) {
+        armedContinuation = arm
     }
 }

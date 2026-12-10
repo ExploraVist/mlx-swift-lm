@@ -675,6 +675,14 @@ public class MiniCPMV46: Module, VLMModel {
         }
 
         let typedCache: [KVCache?]? = cache.isEmpty ? nil : cache.map { $0 }
+        // Prefix cache stage B: continue from the prefix's rope delta, which a prepare in
+        // between (another request) may have replaced.
+        if input.image == nil, let arm = armedContinuation,
+            arm.matches(cache, offset: languageModel.cacheOffset(typedCache))
+        {
+            armedContinuation = nil
+            if case .ropeDelta(let delta) = arm.state { ropeDelta = delta }
+        }
         var positionIds: MLXArray? = nil
         if config.usesCanvasRoPE {
             positionIds = try canvasPositionIds(
@@ -691,7 +699,10 @@ public class MiniCPMV46: Module, VLMModel {
     /// `cacheOffset + ropeDelta` on all three axes. Kept on the model rather than in
     /// `LMOutput.State` because `TokenIterator.prepare` drops the state of a `.logits`
     /// prepare result. Set by every `prepare`; always 0 for 4.6.
-    private var ropeDelta = 0
+    private(set) var ropeDelta = 0
+
+    /// Prefix cache stage B's rope delta, for the prepare that continues the armed cache.
+    private var armedContinuation: PrefixContinuationArm?
 
     /// Prompt positions [3, 1, L] for canvas M-RoPE; updates `ropeDelta`.
     ///
@@ -814,6 +825,32 @@ enum MiniCPMV46Error: LocalizedError {
         case .imageProcessingFailed(let msg):
             return "MiniCPM-V image processing failed: \(msg)"
         }
+    }
+}
+
+// MARK: - Prefix cache
+
+extension MiniCPMV46: PrefixCacheModel {
+    var prefixImageTokenId: Int { config.imageTokenId }
+
+    func promptPositions(tokens: [Int], frames: [THW]) throws -> PromptPositions {
+        guard config.usesCanvasRoPE else {
+            // 4.6: sequential ids on all three axes, delta 0.
+            let ids = Array(0 ..< tokens.count)
+            return PromptPositions(positions: [ids, ids, ids], ropeDelta: 0)
+        }
+        let (positions, delta) = try MiniCPMVCanvasRoPE.positionIds(
+            inputIds: tokens, grids: frames.map { ($0.h, $0.w) }, markers: config.canvasMarkers,
+            mergeFactor: config.canvasMergeFactor)
+        return PromptPositions(positions: positions, ropeDelta: delta)
+    }
+
+    func prefixPositionState(after output: LMOutput) -> PrefixPositionState {
+        .ropeDelta(ropeDelta)
+    }
+
+    func armContinuation(_ arm: PrefixContinuationArm) {
+        armedContinuation = arm
     }
 }
 
@@ -1065,28 +1102,17 @@ public final class MiniCPMVProcessor: UserInputProcessor {
         // Image path (single image supported; first image used)
         let ciImage = try input.images[0].asCIImage()
         let oriented = MediaProcessing.apply(ciImage, processing: input.processing)
-        let size = (
-            w: Int(oriented.extent.width.rounded()), h: Int(oriented.extent.height.rounded())
-        )
+        let slicing = sliceLayout(oriented)
 
         var strips: [MLXArray] = []
         var frames: [THW] = []
 
-        let maxSliceNums = config.maxSliceNums
-        let grid = config.sliceMode ? getSlicedGrid(size, maxSliceNums: maxSliceNums) : nil
+        // Overview image (no upscale when sliced) + refined slices.
+        let (overview, oh, ow) = try packedStrip(oriented, size: slicing.overview)
+        strips.append(overview)
+        frames.append(THW(1, oh, ow))
 
-        if let grid {
-            // Overview image (no upscale) + refined slices.
-            let bestResize = findBestResize(
-                size, scaleResolution: config.scaleResolution, patchSize: config.patchSize,
-                allowUpscale: false)
-            let (overview, oh, ow) = try packedStrip(oriented, size: bestResize)
-            strips.append(overview)
-            frames.append(THW(1, oh, ow))
-
-            let refineSize = getRefineSize(
-                size, grid: grid, scaleResolution: config.scaleResolution,
-                patchSize: config.patchSize, allowUpscale: true)
+        if let grid = slicing.grid, let refineSize = slicing.refine {
             let refined = MediaProcessing.resampleBicubic(
                 oriented, to: CGSize(width: refineSize.w, height: refineSize.h))
             let cellW = refineSize.w / grid.x
@@ -1110,15 +1136,43 @@ public final class MiniCPMVProcessor: UserInputProcessor {
                     frames.append(THW(1, sh, sw))
                 }
             }
-        } else {
-            let bestResize = findBestResize(
-                size, scaleResolution: config.scaleResolution, patchSize: config.patchSize,
-                allowUpscale: true)
-            let (overview, oh, ow) = try packedStrip(oriented, size: bestResize)
-            strips.append(overview)
-            frames.append(THW(1, oh, ow))
         }
 
+        let ids = imageTokenIds(input, prompt: prompt, frames: frames, grid: slicing.grid)
+
+        let pixels = concatenated(strips, axis: 1).expandedDimensions(axis: 0)
+
+        return LMInput(
+            text: .init(tokens: MLXArray(ids.map { Int32($0) }).expandedDimensions(axis: 0)),
+            image: .init(pixels: pixels, frames: frames)
+        )
+    }
+
+    // MARK: prompt layout
+
+    /// Overview size, slice grid and refined size of an image, from its size alone.
+    private func sliceLayout(_ oriented: CIImage) -> (
+        overview: (w: Int, h: Int), grid: (x: Int, y: Int)?, refine: (w: Int, h: Int)?
+    ) {
+        let size = (
+            w: Int(oriented.extent.width.rounded()), h: Int(oriented.extent.height.rounded())
+        )
+        let grid = config.sliceMode ? getSlicedGrid(size, maxSliceNums: config.maxSliceNums) : nil
+        let overview = findBestResize(
+            size, scaleResolution: config.scaleResolution, patchSize: config.patchSize,
+            allowUpscale: grid == nil)
+        guard let grid else { return (overview, nil, nil) }
+        let refine = getRefineSize(
+            size, grid: grid, scaleResolution: config.scaleResolution,
+            patchSize: config.patchSize, allowUpscale: true)
+        return (overview, grid, refine)
+    }
+
+    /// Token ids of an image prompt whose image has `frames` (overview first, then the slices
+    /// row by row) laid out on `grid`.
+    private func imageTokenIds(
+        _ input: UserInput, prompt: String, frames: [THW], grid: (x: Int, y: Int)?
+    ) -> [Int] {
         // Assemble token ids (4.7 drops the parentheses):
         // <|im_start|>user\n ( [image blocks] )\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n
         let (open, close) = layout == .v46 ? ("(", ")") : ("", "")
@@ -1161,11 +1215,26 @@ public final class MiniCPMVProcessor: UserInputProcessor {
         ids += [imStartId]
         ids += encode("assistant\n<think>\n\n</think>\n\n")
 
-        let pixels = concatenated(strips, axis: 1).expandedDimensions(axis: 0)
+        return ids
+    }
+}
 
-        return LMInput(
-            text: .init(tokens: MLXArray(ids.map { Int32($0) }).expandedDimensions(axis: 0)),
-            image: .init(pixels: pixels, frames: frames)
-        )
+extension MiniCPMVProcessor: PromptTokenRendering {
+    /// The token ids `prepare(input:)` gives, from the image size alone: no pixels are made.
+    public func promptTokens(input: UserInput) throws -> [Int] {
+        guard !input.images.isEmpty else {
+            throw PrefixCache.Failure.unsupportedInput("text-only prompt")
+        }
+        let prompt = extractText(input).trimmingCharacters(in: .whitespacesAndNewlines)
+        let oriented = MediaProcessing.apply(
+            try input.images[0].asCIImage(), processing: input.processing)
+        let slicing = sliceLayout(oriented)
+        let p = config.patchSize
+        var frames = [THW(1, slicing.overview.h / p, slicing.overview.w / p)]
+        if let grid = slicing.grid, let refine = slicing.refine {
+            let cell = THW(1, refine.h / grid.y / p, refine.w / grid.x / p)
+            frames += Array(repeating: cell, count: grid.x * grid.y)
+        }
+        return imageTokenIds(input, prompt: prompt, frames: frames, grid: slicing.grid)
     }
 }
