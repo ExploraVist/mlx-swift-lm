@@ -271,6 +271,111 @@ final class MiniCPMV47Tests: XCTestCase {
             "4.6 keeps the (<image>./</image>) wrapping")
     }
 
+    /// A system message goes first, in ChatML, as the chat template writes it; a chat with only
+    /// a photo in the user turn keeps the image layout and a valid canvas.
+    func testSystemMessageComesFirstInChatML() async throws {
+        let tokenizer = CharTokenizer()
+        let processor = try await makeProcessor("MiniCPMV4_7Processor", tokenizer: tokenizer)
+        let image = CIImage(color: CIColor(red: 0.2, green: 0.5, blue: 0.8))
+            .cropped(to: CGRect(x: 0, y: 0, width: 1000, height: 700))
+        let input = UserInput(chat: [
+            .system("Be brief."),
+            .user("", images: [.ciImage(image)]),
+        ])
+        let prepared = try await processor.prepare(input: input)
+        let ids = prepared.text.tokens.reshaped(-1).asArray(Int32.self).map(Int.init)
+
+        // <|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\n<image_id>
+        let head =
+            [248_045] + tokenizer.encode(text: "system\nBe brief.", addSpecialTokens: false)
+            + [248_046] + tokenizer.encode(text: "\n", addSpecialTokens: false) + [248_045]
+            + tokenizer.encode(text: "user\n", addSpecialTokens: false)
+        XCTAssertEqual(Array(ids.prefix(head.count)), head)
+        XCTAssertEqual(ids[head.count], imageIdStart)
+
+        let frames = try XCTUnwrap(prepared.image?.frames)
+        let (positions, _) = try MiniCPMVCanvasRoPE.positionIds(
+            inputIds: ids, grids: frames.map { ($0.h, $0.w) }, markers: .minicpmV47,
+            mergeFactor: 4)
+        XCTAssertEqual(positions[0].count, ids.count)
+
+        // An image-only user turn: </slice><|im_end|>, with no newline between (the template
+        // trims the content, which mlx-vlm's prompt shows).
+        let tail =
+            [sliceEnd, 248_046] + tokenizer.encode(text: "\n", addSpecialTokens: false) + [248_045]
+            + tokenizer.encode(text: "assistant\n<think>\n\n</think>\n\n", addSpecialTokens: false)
+        XCTAssertEqual(Array(ids.suffix(tail.count)), tail)
+    }
+
+    func testNoSystemMessageLeavesTheLayoutAlone() async throws {
+        let processor = try await makeProcessor("MiniCPMV4_7Processor", tokenizer: CharTokenizer())
+        let image = CIImage(color: CIColor(red: 0.2, green: 0.5, blue: 0.8))
+            .cropped(to: CGRect(x: 0, y: 0, width: 1000, height: 700))
+        let plain = try await processor.prepare(
+            input: UserInput(prompt: .text("Hi"), images: [.ciImage(image)]))
+        let chat = try await processor.prepare(
+            input: UserInput(chat: [.user("Hi", images: [.ciImage(image)])]))
+        XCTAssertEqual(
+            plain.text.tokens.reshaped(-1).asArray(Int32.self),
+            chat.text.tokens.reshaped(-1).asArray(Int32.self))
+    }
+
+    /// With an image first, 4.7 trims only the end of the prompt, as the template's trim of the
+    /// whole content does.
+    func testV47TrimsOnlyTheEndOfAPromptAfterAnImage() async throws {
+        let tokenizer = CharTokenizer()
+        let processor = try await makeProcessor("MiniCPMV4_7Processor", tokenizer: tokenizer)
+        let input = try await processor.prepare(input: imageInput(prompt: " Hi \n"))
+        let ids = input.text.tokens.reshaped(-1).asArray(Int32.self).map(Int.init)
+        let want: [Int] =
+            [sliceEnd] + tokenizer.encode(text: "\n Hi", addSpecialTokens: false) + [248_046]
+        XCTAssertTrue(ids.indices.contains { i in Array(ids[i...].prefix(want.count)) == want })
+
+        // A prompt of only spaces and newlines ends like an image-only turn.
+        let blank = try await processor.prepare(input: imageInput(prompt: " \n"))
+        let blankIds = blank.text.tokens.reshaped(-1).asArray(Int32.self).map(Int.init)
+        let end: [Int] = [sliceEnd, 248_046]
+        XCTAssertTrue(
+            blankIds.indices.contains { i in Array(blankIds[i...].prefix(end.count)) == end })
+    }
+
+    /// Text alone: the first system message, then the trimmed user text.
+    func testV47TextOnlyChatWithSystemMessage() async throws {
+        let tokenizer = CharTokenizer()
+        let processor = try await makeProcessor("MiniCPMV4_7Processor", tokenizer: tokenizer)
+        let input = try await processor.prepare(
+            input: UserInput(chat: [.system("Be brief."), .system("Ignored."), .user(" Hi ")]))
+        let ids = input.text.tokens.reshaped(-1).asArray(Int32.self).map(Int.init)
+        let nl = tokenizer.encode(text: "\n", addSpecialTokens: false)
+        var want: [Int] = [248_045]
+        want += tokenizer.encode(text: "system\nBe brief.", addSpecialTokens: false)
+        want += [248_046] + nl + [248_045]
+        want += tokenizer.encode(text: "user\nHi", addSpecialTokens: false)
+        want += [248_046] + nl + [248_045]
+        want += tokenizer.encode(
+            text: "assistant\n<think>\n\n</think>\n\n", addSpecialTokens: false)
+        XCTAssertEqual(ids, want)
+    }
+
+    /// The trim and the image-only ending belong to 4.7. 4.6 keeps the prompt as given and
+    /// the newline after the image, as before this change.
+    func testV46KeepsPromptTextAndNewline() async throws {
+        let tokenizer = CharTokenizer()
+        let processor = try await makeProcessor("MiniCPMV4_6Processor", tokenizer: tokenizer)
+        func tail(_ prompt: String) async throws -> Bool {
+            let input = try await processor.prepare(input: imageInput(prompt: prompt))
+            let ids = input.text.tokens.reshaped(-1).asArray(Int32.self).map(Int.init)
+            let want =
+                [sliceEnd] + tokenizer.encode(text: ")\n" + prompt, addSpecialTokens: false)
+                + [248_046]
+            return ids.indices.contains { i in Array(ids[i...].prefix(want.count)) == want }
+        }
+        let spaced = try await tail(" Hi ")
+        XCTAssertTrue(spaced, "4.6 keeps the spaces around the prompt")
+        let empty = try await tail("")
+        XCTAssertTrue(empty, "4.6 keeps the newline after the image when the prompt is empty")
+    }
+
     /// 640x483 refines each of the 2x1 slices from 320x483 to 364x550, and 364 / 56 = 6.5.
     /// Python's `round` gives 6 (slice grid 40x24 patches, as mlx-vlm's 4.7 processor
     /// reports); the 4.6 layout keeps its original rounding (7 -> 40x28).

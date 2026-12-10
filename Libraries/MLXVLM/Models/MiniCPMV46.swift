@@ -1018,14 +1018,59 @@ public final class MiniCPMVProcessor: UserInputProcessor {
         }
     }
 
+    /// The chat's system message, if it has one: the first `.system` message's text. The
+    /// ChatML template writes a system message only in the first place.
+    private func extractSystem(_ input: UserInput) -> String? {
+        let texts: [String]
+        switch input.prompt {
+        case .text:
+            return nil
+        case .messages(let messages):
+            texts = messages.compactMap { message -> String? in
+                guard message["role"] as? String == "system" else { return nil }
+                return message["content"] as? String
+            }
+        case .chat(let messages):
+            texts = messages.filter { $0.role == .system }.map { $0.content }
+        }
+        // Trimmed, as the chat template trims each message's content.
+        guard let text = texts.first?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty
+        else { return nil }
+        return text
+    }
+
+    /// `<|im_start|>system\n{text}<|im_end|>\n`, as the model's ChatML chat template writes a
+    /// system message, or nothing when the input has none.
+    private func systemIds(_ input: UserInput) -> [Int] {
+        guard let system = extractSystem(input) else { return [] }
+        return [imStartId] + encode("system\n" + system) + [imEndId] + encode("\n")
+    }
+
+    /// `text` without the spaces and newlines at its end.
+    static func trimmingTrailingWhitespace(_ text: String) -> String {
+        var end = text.endIndex
+        while end > text.startIndex,
+            text[text.index(before: end)].unicodeScalars.allSatisfy(
+                CharacterSet.whitespacesAndNewlines.contains)
+        {
+            end = text.index(before: end)
+        }
+        return String(text[..<end])
+    }
+
     // MARK: UserInputProcessor
 
     public func prepare(input: UserInput) async throws -> LMInput {
-        let prompt = extractText(input)
+        // The 4.7 chat template trims each message's whole content. With text alone that trims
+        // both ends of the prompt. With an image first, the content starts with the image, so
+        // only the end of the prompt is trimmed. 4.6 keeps the text as given, because no parity
+        // check has covered a trimmed 4.6 prompt.
+        let raw = extractText(input)
 
         // Text-only path
         if input.images.isEmpty {
-            var ids: [Int] = [imStartId]
+            let prompt = layout == .v47 ? raw.trimmingCharacters(in: .whitespacesAndNewlines) : raw
+            var ids: [Int] = systemIds(input) + [imStartId]
             ids += encode("user\n" + prompt)
             ids += [imEndId]
             ids += encode("\n")
@@ -1033,6 +1078,7 @@ public final class MiniCPMVProcessor: UserInputProcessor {
             ids += encode("assistant\n<think>\n\n</think>\n\n")
             return LMInput(tokens: MLXArray(ids.map { Int32($0) }).expandedDimensions(axis: 0))
         }
+        let prompt = layout == .v47 ? Self.trimmingTrailingWhitespace(raw) : raw
 
         // Image path (single image supported; first image used)
         let ciImage = try input.images[0].asCIImage()
@@ -1094,7 +1140,7 @@ public final class MiniCPMVProcessor: UserInputProcessor {
         // Assemble token ids (4.7 drops the parentheses):
         // <|im_start|>user\n ( [image blocks] )\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n
         let (open, close) = layout == .v46 ? ("(", ")") : ("", "")
-        var ids: [Int] = [imStartId]
+        var ids: [Int] = systemIds(input) + [imStartId]
         ids += encode("user\n" + open)
 
         // <image_id>0</image_id>
@@ -1126,7 +1172,9 @@ public final class MiniCPMVProcessor: UserInputProcessor {
             }
         }
 
-        ids += encode(close + "\n" + prompt)
+        // On 4.7 an image-only user turn ends right after the image, as the template's trim
+        // leaves it. 4.6 keeps its old layout.
+        ids += encode(layout == .v47 && prompt.isEmpty ? close : close + "\n" + prompt)
         ids += [imEndId]
         ids += encode("\n")
         ids += [imStartId]
