@@ -317,6 +317,25 @@ final class MiniCPMV47Tests: XCTestCase {
             plain.text.tokens.reshaped(-1).asArray(Int32.self), chat.text.tokens.reshaped(-1).asArray(Int32.self))
     }
 
+    /// The trim and the image-only ending belong to 4.7. 4.6 keeps the prompt as given and
+    /// the newline after the image, as before this change.
+    func testV46KeepsPromptTextAndNewline() async throws {
+        let tokenizer = CharTokenizer()
+        let processor = try await makeProcessor("MiniCPMV4_6Processor", tokenizer: tokenizer)
+        func tail(_ prompt: String) async throws -> Bool {
+            let input = try await processor.prepare(input: imageInput(prompt: prompt))
+            let ids = input.text.tokens.reshaped(-1).asArray(Int32.self).map(Int.init)
+            let want =
+                [sliceEnd] + tokenizer.encode(text: ")\n" + prompt, addSpecialTokens: false)
+                + [248_046]
+            return ids.indices.contains { i in Array(ids[i...].prefix(want.count)) == want }
+        }
+        let spaced = try await tail(" Hi ")
+        XCTAssertTrue(spaced, "4.6 keeps the spaces around the prompt")
+        let empty = try await tail("")
+        XCTAssertTrue(empty, "4.6 keeps the newline after the image when the prompt is empty")
+    }
+
     /// 640x483 refines each of the 2x1 slices from 320x483 to 364x550, and 364 / 56 = 6.5.
     /// Python's `round` gives 6 (slice grid 40x24 patches, as mlx-vlm's 4.7 processor
     /// reports); the 4.6 layout keeps its original rounding (7 -> 40x28).

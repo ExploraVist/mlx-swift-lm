@@ -1037,8 +1037,10 @@ public final class MiniCPMVProcessor: UserInputProcessor {
     // MARK: UserInputProcessor
 
     public func prepare(input: UserInput) async throws -> LMInput {
-        // The chat template trims each message's content, so do the same.
-        let prompt = extractText(input).trimmingCharacters(in: .whitespacesAndNewlines)
+        // The 4.7 chat template trims each message's content, so do the same there. 4.6 keeps
+        // the text as given, because no parity check has covered a trimmed 4.6 prompt.
+        let raw = extractText(input)
+        let prompt = layout == .v47 ? raw.trimmingCharacters(in: .whitespacesAndNewlines) : raw
 
         // Text-only path
         if input.images.isEmpty {
@@ -1143,8 +1145,9 @@ public final class MiniCPMVProcessor: UserInputProcessor {
             }
         }
 
-        // An image-only user turn ends right after the image, as the template's trim leaves it.
-        ids += encode(prompt.isEmpty ? close : close + "\n" + prompt)
+        // On 4.7 an image-only user turn ends right after the image, as the template's trim
+        // leaves it. 4.6 keeps its old layout.
+        ids += encode(layout == .v47 && prompt.isEmpty ? close : close + "\n" + prompt)
         ids += [imEndId]
         ids += encode("\n")
         ids += [imStartId]
