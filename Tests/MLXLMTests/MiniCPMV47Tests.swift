@@ -298,6 +298,13 @@ final class MiniCPMV47Tests: XCTestCase {
             inputIds: ids, grids: frames.map { ($0.h, $0.w) }, markers: .minicpmV47,
             mergeFactor: 4)
         XCTAssertEqual(positions[0].count, ids.count)
+
+        // An image-only user turn: </slice><|im_end|>, with no newline between (the template
+        // trims the content, which mlx-vlm's prompt shows).
+        let tail =
+            [sliceEnd, 248_046] + tokenizer.encode(text: "\n", addSpecialTokens: false) + [248_045]
+            + tokenizer.encode(text: "assistant\n<think>\n\n</think>\n\n", addSpecialTokens: false)
+        XCTAssertEqual(Array(ids.suffix(tail.count)), tail)
     }
 
     func testNoSystemMessageLeavesTheLayoutAlone() async throws {
