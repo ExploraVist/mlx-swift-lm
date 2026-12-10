@@ -687,8 +687,10 @@ public struct TokenIterator: TokenIteratorProtocol {
         case .logits(let result):
             y = .init(tokens: convertToToken(logits: result.logits))
             asyncEval(y.tokens)
-
-            break
+            // Carry the prefill state into decode, as step(previous:) does for later steps.
+            // Qwen3.5 keeps its M-RoPE deltas here; without them the first answer token sits at
+            // position 0 and every later one is off by the image's delta.
+            self.state = result.state
         }
     }
 
