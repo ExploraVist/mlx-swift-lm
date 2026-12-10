@@ -60,6 +60,27 @@ struct Check {
                 return (tokens, first)
             }
 
+            /// Last-row float32 logits of the prompt and of each step fed `tokens`, as
+            /// TokenIterator runs them (prepare state dropped, step states kept).
+            func forced(_ input: LMInput, cache: [KVCache]?, tokens: [Int]) throws -> [MLXArray] {
+                let cache = cache ?? context.model.newCache(parameters: parameters)
+                guard
+                    case .logits(let prompt) = try context.model.prepare(
+                        input, cache: cache, windowSize: nil)
+                else { return [] }
+                var logits = [prompt.logits[0, -1].asType(.float32)]
+                var state: LMOutput.State? = nil
+                for token in tokens.dropLast() {
+                    let out = context.model(
+                        LMInput.Text(tokens: MLXArray([Int32(token)]))[text: .newAxis],
+                        cache: cache, state: state)
+                    state = out.state
+                    logits.append(out.logits[0, -1].asType(.float32))
+                    eval(logits.last!)
+                }
+                return logits
+            }
+
             // Warm-up: kernels and the first image path.
             let warm = PrefixCache.Prompt(
                 system: system, image: .url(images[0]), textBeforeQuestion: before,
@@ -120,6 +141,36 @@ struct Check {
                         )
                         print("  one ids:   \(oneTokens)")
                         print("  split ids: \(splitTokens)")
+                        // Both paths again, fed the one-pass tokens: logits gap per step and
+                        // the one-pass top-2 margin where the tokens first differ.
+                        let one = try forced(input, cache: nil, tokens: oneTokens)
+                        guard let again = try await PrefixCache.prepare(prompt, context: context),
+                            let rest = try PrefixCache.continuation(
+                                of: again, question: question, context: context)
+                        else { continue }
+                        let split = try forced(rest.input, cache: rest.cache, tokens: oneTokens)
+                        let gaps = zip(one, split).map { abs($0 - $1).max().item(Float.self) }
+                        // Control: the same one-pass prompt without its padding mask (Qwen3.5
+                        // then computes last-row logits only, as stage B does). No split.
+                        let unmasked = try forced(
+                            LMInput(text: .init(tokens: input.text.tokens), image: input.image),
+                            cache: nil, tokens: oneTokens)
+                        let controlGaps = zip(one, unmasked).map {
+                            abs($0 - $1).max().item(Float.self)
+                        }
+                        print(
+                            String(
+                                format:
+                                    "  control (one pass, no mask): max |logit gap| step 0 %.3f, all %.3f",
+                                controlGaps.first ?? 0, controlGaps.max() ?? 0))
+                        let at = diff ?? 0
+                        let top = sorted(one[at])[(-2)...].asArray(Float.self)
+                        print(
+                            String(
+                                format: "  max |logit gap| step 0 %.3f, step %d %.3f, all %.3f; "
+                                    + "one-pass top-2 margin at step %d %.3f",
+                                gaps[0], at, gaps[at], gaps.max() ?? 0, at, top[1] - top[0]))
+                        Memory.clearCache()
                     }
                 }
             }
