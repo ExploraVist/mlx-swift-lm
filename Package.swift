@@ -58,6 +58,16 @@ let package = Package(
             ],
             path: "Tools/minicpm-harness"
         ),
+        .executableTarget(
+            name: "prefix-cache-check",
+            dependencies: [
+                "MLXVLM",
+                "MLXLMCommon",
+                "MLXHuggingFace",
+                .product(name: "Transformers", package: "swift-transformers"),
+            ],
+            path: "Tools/prefix-cache-check"
+        ),
         .target(
             name: "MLXLLM",
             dependencies: [
