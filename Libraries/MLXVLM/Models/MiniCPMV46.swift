@@ -1007,6 +1007,31 @@ public final class MiniCPMVProcessor: UserInputProcessor {
         }
     }
 
+    /// The chat's system message, if it has one: the last `.system` message's text.
+    private func extractSystem(_ input: UserInput) -> String? {
+        let texts: [String]
+        switch input.prompt {
+        case .text:
+            return nil
+        case .messages(let messages):
+            texts = messages.compactMap { message -> String? in
+                guard message["role"] as? String == "system" else { return nil }
+                return message["content"] as? String
+            }
+        case .chat(let messages):
+            texts = messages.filter { $0.role == .system }.map { $0.content }
+        }
+        guard let text = texts.last, !text.isEmpty else { return nil }
+        return text
+    }
+
+    /// `<|im_start|>system\n{text}<|im_end|>\n`, as the model's ChatML chat template writes a
+    /// system message, or nothing when the input has none.
+    private func systemIds(_ input: UserInput) -> [Int] {
+        guard let system = extractSystem(input) else { return [] }
+        return [imStartId] + encode("system\n" + system) + [imEndId] + encode("\n")
+    }
+
     // MARK: UserInputProcessor
 
     public func prepare(input: UserInput) async throws -> LMInput {
@@ -1014,7 +1039,7 @@ public final class MiniCPMVProcessor: UserInputProcessor {
 
         // Text-only path
         if input.images.isEmpty {
-            var ids: [Int] = [imStartId]
+            var ids: [Int] = systemIds(input) + [imStartId]
             ids += encode("user\n" + prompt)
             ids += [imEndId]
             ids += encode("\n")
@@ -1083,7 +1108,7 @@ public final class MiniCPMVProcessor: UserInputProcessor {
         // Assemble token ids (4.7 drops the parentheses):
         // <|im_start|>user\n ( [image blocks] )\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n
         let (open, close) = layout == .v46 ? ("(", ")") : ("", "")
-        var ids: [Int] = [imStartId]
+        var ids: [Int] = systemIds(input) + [imStartId]
         ids += encode("user\n" + open)
 
         // <image_id>0</image_id>
