@@ -1,0 +1,75 @@
+//
+//  HalfResidency.swift
+//  mlx-swift-lm
+//
+//  Dynamic residency: keep only the half of a VLM that a step needs (the vision tower for the
+//  image, the language model for the answer) and read the other half back from its
+//  safetensors when it is next needed. A port of the ExploraVist safety bench's version
+//  (ML-RND vlm-bench/safety R20 and R21, from Dominick's
+//  test/describe-qa-dynamic-residency). On an iPhone 18 Pro, Qwen3.5-4B at 1.24 MP peaked at
+//  about 3.6 GB instead of 4.3 GB, and its image step took about 0.54 s longer. So it is a
+//  fallback for memory pressure, not the default.
+//
+
+import Foundation
+import MLX
+import MLXLMCommon
+import MLXNN
+
+/// How much of a VLM's weights stay loaded between steps.
+public enum VLMResidency: Sendable, Equatable {
+    /// Every weight stays loaded: fastest.
+    case allLoaded
+    /// Only the half in use stays loaded; the other is read back from its files when needed.
+    case dynamic
+}
+
+/// A VLM that can switch its residency after loading. Call it inside `ModelContainer.perform`,
+/// so no request runs while it changes. `weightsDirectory` is the folder it was loaded from.
+public protocol ResidencySwitchable: AnyObject {
+    var residency: VLMResidency { get }
+    func setResidency(_ residency: VLMResidency, weightsDirectory: URL) throws
+}
+
+enum HalfResidency {
+    enum Failure: Error {
+        case noWeightsDirectory
+    }
+
+    /// Replaces every parameter under `prefixes` with a one-element placeholder of the same
+    /// dtype, then gives the freed buffers back to the system.
+    static func release(_ model: Module, prefixes: [String]) throws {
+        let placeholders = model.parameters().flattened()
+            .filter { entry in prefixes.contains { entry.0.hasPrefix($0) } }
+            .map { ($0.0, MLXArray.zeros([1], dtype: $0.1.dtype)) }
+        try model.update(parameters: ModuleParameters.unflattened(placeholders), verify: .none)
+        Memory.clearCache()
+    }
+
+    /// Reads the tensors under `prefixes` back from the safetensors in `directory`, with the
+    /// same `sanitize` as `loadWeights`. The loader maps the files lazily, so only the selected
+    /// tensors are read.
+    static func load(
+        _ model: Module, prefixes: [String], directory: URL,
+        sanitize: ([String: MLXArray], [String: String]) -> [String: MLXArray]
+    ) throws {
+        let files = ((try? FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: nil)) ?? [])
+            .filter { $0.pathExtension == "safetensors" }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        var weights = [String: MLXArray]()
+        var metadata = [String: String]()
+        for url in files {
+            let (w, m) = try loadArraysAndMetadata(url: url)
+            for (key, value) in w { weights[key] = value }
+            if metadata.isEmpty { metadata = m }
+        }
+        let subset = sanitize(weights, metadata)
+            .filter { entry in prefixes.contains { entry.key.hasPrefix($0) } }
+        weights.removeAll()
+        eval(Array(subset.values))
+        try model.update(
+            parameters: ModuleParameters.unflattened(subset.map { ($0.key, $0.value) }),
+            verify: .none)
+    }
+}
