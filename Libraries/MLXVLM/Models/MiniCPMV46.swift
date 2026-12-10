@@ -1018,7 +1018,8 @@ public final class MiniCPMVProcessor: UserInputProcessor {
         }
     }
 
-    /// The chat's system message, if it has one: the last `.system` message's text.
+    /// The chat's system message, if it has one: the first `.system` message's text. The
+    /// ChatML template writes a system message only in the first place.
     private func extractSystem(_ input: UserInput) -> String? {
         let texts: [String]
         switch input.prompt {
@@ -1033,7 +1034,7 @@ public final class MiniCPMVProcessor: UserInputProcessor {
             texts = messages.filter { $0.role == .system }.map { $0.content }
         }
         // Trimmed, as the chat template trims each message's content.
-        guard let text = texts.last?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty
+        guard let text = texts.first?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty
         else { return nil }
         return text
     }
@@ -1045,16 +1046,30 @@ public final class MiniCPMVProcessor: UserInputProcessor {
         return [imStartId] + encode("system\n" + system) + [imEndId] + encode("\n")
     }
 
+    /// `text` without the spaces and newlines at its end.
+    static func trimmingTrailingWhitespace(_ text: String) -> String {
+        var end = text.endIndex
+        while end > text.startIndex,
+            text[text.index(before: end)].unicodeScalars.allSatisfy(
+                CharacterSet.whitespacesAndNewlines.contains)
+        {
+            end = text.index(before: end)
+        }
+        return String(text[..<end])
+    }
+
     // MARK: UserInputProcessor
 
     public func prepare(input: UserInput) async throws -> LMInput {
-        // The 4.7 chat template trims each message's content, so do the same there. 4.6 keeps
-        // the text as given, because no parity check has covered a trimmed 4.6 prompt.
+        // The 4.7 chat template trims each message's whole content. With text alone that trims
+        // both ends of the prompt. With an image first, the content starts with the image, so
+        // only the end of the prompt is trimmed. 4.6 keeps the text as given, because no parity
+        // check has covered a trimmed 4.6 prompt.
         let raw = extractText(input)
-        let prompt = layout == .v47 ? raw.trimmingCharacters(in: .whitespacesAndNewlines) : raw
 
         // Text-only path
         if input.images.isEmpty {
+            let prompt = layout == .v47 ? raw.trimmingCharacters(in: .whitespacesAndNewlines) : raw
             var ids: [Int] = systemIds(input) + [imStartId]
             ids += encode("user\n" + prompt)
             ids += [imEndId]
@@ -1063,6 +1078,7 @@ public final class MiniCPMVProcessor: UserInputProcessor {
             ids += encode("assistant\n<think>\n\n</think>\n\n")
             return LMInput(tokens: MLXArray(ids.map { Int32($0) }).expandedDimensions(axis: 0))
         }
+        let prompt = layout == .v47 ? Self.trimmingTrailingWhitespace(raw) : raw
 
         // Image path (single image supported; first image used)
         let ciImage = try input.images[0].asCIImage()

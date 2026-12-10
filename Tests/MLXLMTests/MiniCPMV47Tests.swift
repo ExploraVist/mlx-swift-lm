@@ -311,10 +311,41 @@ final class MiniCPMV47Tests: XCTestCase {
         let processor = try await makeProcessor("MiniCPMV4_7Processor", tokenizer: CharTokenizer())
         let image = CIImage(color: CIColor(red: 0.2, green: 0.5, blue: 0.8))
             .cropped(to: CGRect(x: 0, y: 0, width: 1000, height: 700))
-        let plain = try await processor.prepare(input: UserInput(prompt: .text("Hi"), images: [.ciImage(image)]))
-        let chat = try await processor.prepare(input: UserInput(chat: [.user("Hi", images: [.ciImage(image)])]))
+        let plain = try await processor.prepare(
+            input: UserInput(prompt: .text("Hi"), images: [.ciImage(image)]))
+        let chat = try await processor.prepare(
+            input: UserInput(chat: [.user("Hi", images: [.ciImage(image)])]))
         XCTAssertEqual(
-            plain.text.tokens.reshaped(-1).asArray(Int32.self), chat.text.tokens.reshaped(-1).asArray(Int32.self))
+            plain.text.tokens.reshaped(-1).asArray(Int32.self),
+            chat.text.tokens.reshaped(-1).asArray(Int32.self))
+    }
+
+    /// With an image first, 4.7 trims only the end of the prompt, as the template's trim of the
+    /// whole content does.
+    func testV47TrimsOnlyTheEndOfAPromptAfterAnImage() async throws {
+        let tokenizer = CharTokenizer()
+        let processor = try await makeProcessor("MiniCPMV4_7Processor", tokenizer: tokenizer)
+        let input = try await processor.prepare(input: imageInput(prompt: " Hi \n"))
+        let ids = input.text.tokens.reshaped(-1).asArray(Int32.self).map(Int.init)
+        let want =
+            [sliceEnd] + tokenizer.encode(text: "\n Hi", addSpecialTokens: false) + [248_046]
+        XCTAssertTrue(ids.indices.contains { i in Array(ids[i...].prefix(want.count)) == want })
+    }
+
+    /// Text alone: the first system message, then the trimmed user text.
+    func testV47TextOnlyChatWithSystemMessage() async throws {
+        let tokenizer = CharTokenizer()
+        let processor = try await makeProcessor("MiniCPMV4_7Processor", tokenizer: tokenizer)
+        let input = try await processor.prepare(
+            input: UserInput(chat: [.system("Be brief."), .system("Ignored."), .user(" Hi ")]))
+        let ids = input.text.tokens.reshaped(-1).asArray(Int32.self).map(Int.init)
+        let nl = tokenizer.encode(text: "\n", addSpecialTokens: false)
+        let want =
+            [248_045] + tokenizer.encode(text: "system\nBe brief.", addSpecialTokens: false)
+            + [248_046] + nl + [248_045] + tokenizer.encode(text: "user\nHi", addSpecialTokens: false)
+            + [248_046] + nl + [248_045]
+            + tokenizer.encode(text: "assistant\n<think>\n\n</think>\n\n", addSpecialTokens: false)
+        XCTAssertEqual(ids, want)
     }
 
     /// The trim and the image-only ending belong to 4.7. 4.6 keeps the prompt as given and
